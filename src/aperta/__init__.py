@@ -36,7 +36,7 @@ The library is organized around a six-phase workflow:
 
 All algorithm modules (`od_pairs`, `routing`, `overhead`, `accessibility`,
 `utility`, `traffic_flows`, `geo_processing`, `geo_mapping`,
-`network_processing`, `visualization`, `osm_helpers`, `calibration`,
+`network_processing`, `visualization`, `osm_helpers`, `insee_helpers`, `calibration`,
 `topography`, `errors`) operate on plain numpy / pandas / networkx inputs — no
 filesystem assumptions, no opinionated project structure.
 See `tests/test_workflow.py` for the ~150-line end-to-end toy-world

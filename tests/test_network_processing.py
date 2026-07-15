@@ -15,10 +15,16 @@ from shapely.geometry import LineString, Point, box
 
 from aperta.network_processing import (
     aggregate_edges_to_nodes,
+    connected_component_stats,
     consolidate_intersections,
+    filter_graph_to_polygon,
     flag_node_intersection_topology,
     flag_node_osm_classification,
     lanes_per_direction,
+    largest_weakly_connected_subgraph,
+    missing_edge_field_audit,
+    network_validation_summary,
+    signalized_junction_summary,
 )
 from aperta.network_snap import (
     insert_projected_nodes,
@@ -2446,5 +2452,111 @@ class GraphmlBoolRoundtripTestCase(unittest.TestCase):
             os.unlink(tmp_path)
 
 
-if __name__ == "__main__":
-    unittest.main()
+class NetworkValidationHelpersTestCase(unittest.TestCase):
+    """Spec tests for the higher-level network validation helpers."""
+
+    def _component_graph(self) -> nx.Graph:
+        g = nx.Graph()
+        for node in ("a", "b", "c", "d", "e", "f"):
+            g.add_node(node, x=0.0, y=0.0)
+        g.add_edge("a", "b", highway="residential", length=10.0)
+        g.add_edge("b", "c", highway="residential", length=11.0)
+        g.add_edge("b", "d", highway="primary", length=12.0)
+        g.add_edge("e", "f", highway="secondary", length=13.0)
+        return g
+
+    def _directed_graph(self) -> nx.MultiDiGraph:
+        g = nx.MultiDiGraph()
+        g.add_edge("a", "b", length=1.0)
+        g.add_edge("b", "a", length=1.0)
+        g.add_edge("b", "c", length=1.0)
+        g.add_edge("d", "e", length=1.0)
+        g.add_edge("e", "d", length=1.0)
+        return g
+
+    def _edge_audit_graph(self) -> nx.MultiDiGraph:
+        g = nx.MultiDiGraph()
+        g.add_edge(
+            "a",
+            "b",
+            key=0,
+            highway="residential",
+            length=10.0,
+            geometry=LineString([(0, 0), (1, 0)]),
+        )
+        g.add_edge("a", "b", key=1, highway=None, length=np.nan)
+        g.add_edge("b", "c", key=0, highway="primary")
+        return g
+
+    def _signalized_graph(self) -> nx.Graph:
+        g = nx.Graph()
+        g.add_node("signal_t", is_traffic_signal=1, is_t_junction=1)
+        g.add_node("signal_4", is_traffic_signal=1, is_4way=1)
+        g.add_node("signal_non_intersection", is_traffic_signal=1)
+        g.add_node("unsignalized_t", is_t_junction=1)
+        return g
+
+    def test_connected_component_stats_reports_component_sizes(self):
+        graph = self._component_graph()
+        nodes_before = list(graph.nodes(data=True))
+        edges_before = list(graph.edges(data=True))
+
+        result = connected_component_stats(graph)
+
+        self.assertEqual(list(graph.nodes(data=True)), nodes_before)
+        self.assertEqual(list(graph.edges(data=True)), edges_before)
+        self.assertEqual(list(result.index), [0, 1])
+        self.assertEqual(list(result["n_nodes"]), [4, 2])
+        self.assertEqual(list(result["n_edges"]), [3, 1])
+        self.assertAlmostEqual(result.loc[0, "node_share"], 4 / 6)
+        self.assertAlmostEqual(result.loc[1, "edge_share"], 1 / 4)
+        self.assertTrue(result.loc[0, "is_largest"])
+
+    def test_connected_component_stats_supports_directed_scc(self):
+        result = connected_component_stats(self._directed_graph(), directedness="directed_scc")
+
+        self.assertEqual(list(result["n_nodes"]), [2, 2, 1])
+        self.assertEqual(result.loc[0, "n_edges"], 2)
+        self.assertEqual(result.loc[2, "n_edges"], 0)
+
+    def test_missing_edge_field_audit_reports_missing_fields(self):
+        graph = self._edge_audit_graph()
+
+        result = missing_edge_field_audit(graph, ["highway", "length", "geometry"])
+
+        self.assertEqual(result.loc["highway", "missing_count"], 1)
+        self.assertEqual(result.loc["length", "missing_count"], 2)
+        self.assertEqual(result.loc["geometry", "missing_count"], 2)
+        self.assertEqual(result.loc["highway", "present_count"], 2)
+        self.assertIn(("a", "b", 1), result.loc["highway", "sample_edge_ids"])
+
+    def test_signalized_junction_summary_reports_signalized_nodes(self):
+        graph = self._signalized_graph()
+        nodes_before = list(graph.nodes(data=True))
+        edges_before = list(graph.edges(data=True))
+
+        result = signalized_junction_summary(graph)
+
+        self.assertEqual(list(graph.nodes(data=True)), nodes_before)
+        self.assertEqual(list(graph.edges(data=True)), edges_before)
+        self.assertEqual(result["n_signalized_nodes"], 3)
+        self.assertEqual(result["n_signalized_intersections"], 2)
+        self.assertEqual(result["n_signalized_non_intersection_nodes"], 1)
+        self.assertEqual(result["n_signalized_is_t_junction"], 1)
+        self.assertEqual(result["n_signalized_is_4way"], 1)
+
+    def test_network_validation_summary_includes_the_subreports(self):
+        graph = self._edge_audit_graph()
+        graph.add_node("a", is_traffic_signal=1, is_t_junction=1)
+
+        result = network_validation_summary(
+            graph,
+            required_edge_fields=("highway", "length", "geometry"),
+        )
+
+        self.assertEqual(result["n_nodes"], 3)
+        self.assertEqual(result["n_edges"], 3)
+        self.assertEqual(result["n_components"], 1)
+        self.assertEqual(result["largest_component_n_nodes"], 3)
+        self.assertEqual(result["n_missing_edge_fields"], 3)
+   

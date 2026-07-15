@@ -1,0 +1,16 @@
+{
+  "description": "Riyadh AWR hand-fixed 'fixes' layer (id 21979), extracted under Aimsun Next 27.0.0. Sanctioned PoC data; no client-restricted content.",
+  "source_layer": "fixes (21979)",
+  "counts": {
+    "sections": 13,
+    "nodes": 5,
+    "lanes": 28,
+    "turns": 28,
+    "lane_connectors": 76
+  },
+  "structural": {
+    "short_sections_lt_10m": 0,
+    "endpoint_near_overlaps_lt_0p5m": 1,
+    "duplicate_multiplicity": 0
+  }
+}

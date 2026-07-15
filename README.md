@@ -20,21 +20,23 @@ The name is Latin/Italian for *open* — the condition that accessibility, at ro
 ```bash
 pip install aperta              # algorithms only
 pip install 'aperta[osm]'       # + OSM ingestion (osmnx)
+pip install 'aperta[insee]'     # + INSEE Melodi ingestion (requests)
 pip install 'aperta[examples]'  # + everything needed to run the example notebooks
 ```
 
 Requires Python ≥ 3.11.
 
-The `osm_helpers` and `topography` modules import their backing libraries
-(`osmnx`, `rasterio`, `requests`) lazily — install the matching `[osm]` /
-`[topo]` extra if you use them, otherwise an `ImportError` surfaces at first use.
+The `osm_helpers`, `insee_helpers`, and `topography` modules import their
+backing libraries (`osmnx`, `requests`, `rasterio`) lazily — install the
+matching `[osm]` / `[insee]` / `[topo]` extra if you use them, otherwise an
+`ImportError` surfaces at first use.
 
 For development:
 
 ```bash
 git clone git@github.com:mmiotti/aperta.git
 cd aperta
-pip install -e ".[osm,topo,h3]"
+pip install -e ".[osm,topo,h3,insee]"
 python -m unittest discover -s tests -t .
 ```
 
@@ -84,6 +86,35 @@ A complete, runnable version (OSM ingestion, plotting): [`examples/minimal/acces
 ## Modules
 
 See the [API reference](https://aperta.readthedocs.io/en/latest/api/) for module-by-module documentation.
+
+### OSM → Aimsun / SUMO network preparation
+
+A governed network-preparation capability lives alongside the accessibility core
+(all Aimsun-free, unit-testable without any simulator). One accepted canonical
+interpretation is exported independently to Aimsun and SUMO:
+
+- **Structure** — `network_identity` (deterministic, source-anchored ids),
+  `network_entities` (canonical entity model + decision ledger),
+  `reverse_pair_classifier` (multi-class carriageway dedup: exact / logical /
+  divided / parallel / ambiguous, with same-direction detection),
+  `junction_clustering` (proximity clustering with hard grade guards),
+  `junction_setback`.
+- **Canonical package** — `network_package` (Network Evidence Package with a
+  deterministic canonical digest), `network_package_builder`.
+- **Exporters** — `aimsun_export` (canonical → import GeoPackage + mapping),
+  `sumo_export` (canonical → SUMO Plain XML → `netconvert`), `export_parity`
+  (both from one digest, 100% coverage).
+- **SUMO shadow** — `sumo_env` (pinned 1.27.1), `sumo_shadow` (S0/S1/S2
+  profiles), `sumo_parse`, `sumo_differential`, `osm_xml_source`.
+- **QA** — `geometry_diff`, `lane_overlap` (topology-keyed duplicate detection +
+  `RunResult` findings), `movement_derivation`, `connector_curves`,
+  `imagery_evidence` (evidence-only hotspot scaffold), `run_result`.
+- **Orchestration** — `prepare_network` runs the full chain to a structured
+  `RunResult`.
+
+The Aimsun-side orchestration and aconsole runners live in the `aimsun-psp`
+`osmimporter` pipeline. The design/spec set is in that pipeline's
+`docs/audit/osm-aimsun-sumo-audit-2026-07-14/`.
 
 ## Design
 

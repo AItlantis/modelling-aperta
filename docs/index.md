@@ -27,6 +27,7 @@ APIs may change without notice until v1.0.
 ```bash
 pip install aperta              # algorithms only
 pip install 'aperta[osm]'       # + OSM ingestion (osmnx)
+pip install 'aperta[insee]'     # + INSEE Melodi ingestion (requests)
 pip install 'aperta[examples]'  # + everything needed to run the example notebooks
 ```
 
@@ -53,7 +54,7 @@ The [API reference](api/index) covers every public function and class
 across aperta's algorithm modules: routing, accessibility metrics, OD
 pair structures, trip overheads, utility-based costs, traffic flow
 estimation, edge-weight calibration, and the supporting geo / network /
-OSM / topography helpers.
+OSM / INSEE / topography helpers.
 
 ```{toctree}
 :hidden:

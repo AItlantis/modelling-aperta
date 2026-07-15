@@ -12,9 +12,13 @@ Two concerns, separated:
    each feature with per-category count + weighted-count columns, drop
    features matching no category.
 
-2. **Network downloads** — `fetch_network` wraps
-   `osmnx.graph_from_polygon` + `osmnx.project_graph` so the standard
+2. **Network downloads** — `fetch_network` / `fetch_road_network_components`
+   wrap `osmnx.graph_from_polygon` + `osmnx.project_graph` so the standard
    "fetch in EPSG:4326, project to a metric CRS" pattern is one line.
+
+3. **Traffic signals** — `fetch_traffic_signals` downloads OSM nodes tagged
+   `highway=traffic_signals` within a polygon and returns them as a
+   GeoDataFrame.
 
 Categorization without download (when POIs come from another source —
 cached, a different provider, etc.) is also exposed as `categorize_pois`.
@@ -45,9 +49,14 @@ Example category map::
 
 from __future__ import annotations
 
+import math
+from pathlib import Path
+from typing import Callable
+
 import geopandas as gpd
 import networkx as nx
 import shapely.geometry.base
+from shapely.geometry import box
 
 # A category map: `{user_category -> [(osm_tag_pair, weight), ...]}`
 # where `osm_tag_pair` is a `'key:value'` string like `'shop:supermarket'`.
@@ -85,6 +94,15 @@ def osm_tag_query_for_categories(category_map: CategoryMap) -> dict[str, bool | 
             key, value = tag_pair.split(":", 1)
             out.setdefault(key, set()).add(value)
     return {k: sorted(v) for k, v in out.items()}
+
+
+def bbox_to_polygon(north: float, south: float, east: float, west: float):
+    """Build an EPSG:4326 shapely polygon from north/south/east/west bounds."""
+    if north < south:
+        raise ValueError("`north` must be greater than or equal to `south`.")
+    if east < west:
+        raise ValueError("`east` must be greater than or equal to `west`.")
+    return box(west, south, east, north)
 
 
 def categorize_pois(
@@ -151,6 +169,45 @@ def categorize_pois(
     return pois
 
 
+def _require_osmnx():
+    """Import osmnx lazily with a helpful error if it is unavailable."""
+    try:
+        import osmnx as ox
+    except ImportError as exc:  # pragma: no cover - exercised via unit tests
+        raise ImportError(
+            "`osmnx` is required for this helper. Install `aperta[osm]` to enable it."
+        ) from exc
+    return ox
+
+
+def _polygon_to_4326(
+    polygon: shapely.geometry.base.BaseGeometry,
+    polygon_crs: str,
+) -> shapely.geometry.base.BaseGeometry:
+    return gpd.GeoSeries([polygon], crs=polygon_crs).to_crs("EPSG:4326").iloc[0]
+
+
+def _resolve_query_polygon(
+    polygon: shapely.geometry.base.BaseGeometry | None,
+    polygon_crs: str | None,
+    *,
+    north: float | None = None,
+    south: float | None = None,
+    east: float | None = None,
+    west: float | None = None,
+) -> shapely.geometry.base.BaseGeometry:
+    if polygon is not None:
+        if polygon_crs is None:
+            return polygon
+        return _polygon_to_4326(polygon, polygon_crs)
+    if None not in (north, south, east, west):
+        return bbox_to_polygon(north=north, south=south, east=east, west=west)
+    raise ValueError(
+        "Provide either `polygon` + `polygon_crs` or all four bbox bounds "
+        "(`north`, `south`, `east`, `west`)."
+    )
+
+
 # ---------------------------------------------------------------------------
 # End-to-end fetchers — require osmnx
 # ---------------------------------------------------------------------------
@@ -192,9 +249,9 @@ def fetch_pois(
         GeoDataFrame indexed by OSM ID with the original OSM tag columns
         plus per-category count + weight columns.
     """
-    import osmnx as ox
+    ox = _require_osmnx()
 
-    polygon_4326 = gpd.GeoSeries([polygon], crs=polygon_crs).to_crs("EPSG:4326").iloc[0]
+    polygon_4326 = _polygon_to_4326(polygon, polygon_crs)
     tags_query = osm_tag_query_for_categories(category_map)
     raw = ox.features_from_polygon(polygon_4326, tags=tags_query)
     raw = raw[raw.geometry.type.isin(["Point", "Polygon", "MultiPolygon"])]
@@ -241,14 +298,289 @@ def fetch_network(
         `networkx.MultiDiGraph`. Nodes carry `x` / `y` attributes in
         `target_crs` (or EPSG:4326 if no target).
     """
-    import osmnx as ox
+    ox = _require_osmnx()
 
-    polygon_4326 = gpd.GeoSeries([polygon], crs=polygon_crs).to_crs("EPSG:4326").iloc[0]
+    polygon_4326 = _polygon_to_4326(polygon, polygon_crs)
     graph = ox.graph_from_polygon(
         polygon_4326,
         network_type=network_type,
         simplify=simplify,
     )
+    if target_crs is not None:
+        graph = ox.project_graph(graph, to_crs=target_crs)
+    return graph
+
+
+def fetch_road_network_components(
+    polygon: shapely.geometry.base.BaseGeometry | None = None,
+    polygon_crs: str | None = None,
+    network_type: str = "drive",
+    *,
+    north: float | None = None,
+    south: float | None = None,
+    east: float | None = None,
+    west: float | None = None,
+    target_crs: str | None = None,
+    simplify: bool = True,
+):
+    """Fetch an OSM road network and return its connected components.
+
+    This is a thin wrapper around `osmnx.graph_from_polygon` that preserves
+    disconnected components via `retain_all=True`. Use when the caller wants
+    the full road graph inside the area of interest, not just the largest
+    connected subgraph. Returns the full graph plus component subgraphs sorted
+    largest-first by node count.
+    """
+    ox = _require_osmnx()
+
+    polygon_4326 = _resolve_query_polygon(
+        polygon,
+        polygon_crs,
+        north=north,
+        south=south,
+        east=east,
+        west=west,
+    )
+    graph = ox.graph_from_polygon(
+        polygon_4326,
+        network_type=network_type,
+        simplify=simplify,
+        retain_all=True,
+    )
+    if target_crs is not None:
+        graph = ox.project_graph(graph, to_crs=target_crs)
+    if graph.is_directed():
+        component_nodes = nx.weakly_connected_components(graph)
+    else:
+        component_nodes = nx.connected_components(graph)
+    components = [
+        graph.subgraph(nodes).copy()
+        for nodes in sorted(component_nodes, key=len, reverse=True)
+    ]
+    return graph, components
+
+
+def fetch_traffic_signals(
+    polygon: shapely.geometry.base.BaseGeometry | None = None,
+    polygon_crs: str | None = None,
+    *,
+    north: float | None = None,
+    south: float | None = None,
+    east: float | None = None,
+    west: float | None = None,
+    target_crs: str | None = None,
+):
+    """Fetch OSM traffic-signal nodes inside `polygon`.
+
+    Returns a GeoDataFrame of OSM nodes tagged `highway=traffic_signals`.
+    The result is optionally reprojected to `target_crs`.
+    """
+    ox = _require_osmnx()
+
+    polygon_4326 = _resolve_query_polygon(
+        polygon,
+        polygon_crs,
+        north=north,
+        south=south,
+        east=east,
+        west=west,
+    )
+    signals = ox.features_from_polygon(
+        polygon_4326,
+        tags={"highway": ["traffic_signals"]},
+    )
+    if "geometry" in signals.columns:
+        signals = signals[signals.geometry.type == "Point"]
+    if target_crs is not None:
+        signals = signals.to_crs(target_crs)
+    return signals
+
+
+# Minimum intersection area (m²) for a tile to be kept by `tile_polygon`.
+# Promotes the guard `riyadh_city_tiled_prepare.py`'s `build_tiles` used to
+# drop tiles that only sliver-overlap the boundary (e.g. a tile whose corner
+# just clips the boundary edge) — those tiles would fetch a near-empty OSM
+# graph for the cost of a full Overpass call.
+_MIN_TILE_INTERSECTION_AREA_M2 = 1_000_000
+
+
+def tile_polygon(polygon_projected, tile_size_m: float) -> list[dict]:
+    """Cover `polygon_projected` with a `tile_size_m` grid, keeping only
+    tiles that meaningfully overlap it.
+
+    Promotes `build_tiles` from `riyadh_city_tiled_prepare.py`: large-area
+    OSM fetches (a metro region, say) hit Overpass server-side size/time
+    limits as one request, so the standard workaround is to tile the
+    boundary into a grid of smaller bboxes and fetch + compose each tile's
+    graph separately (see `fetch_network_tiled`).
+
+    Args:
+        polygon_projected: shapely (multi)polygon in a projected (metric) CRS
+            — `tile_size_m` is interpreted in that CRS's units.
+        tile_size_m: edge length of each square tile, in the same units as
+            `polygon_projected`'s CRS (typically metres).
+
+    Returns:
+        List of `{"tile_id": int, "geometry": shapely.Polygon, "area_km2":
+        float}` dicts, one per grid cell whose intersection with
+        `polygon_projected` is non-empty and exceeds
+        `_MIN_TILE_INTERSECTION_AREA_M2` (1 km²). `tile_id` is a dense
+        0-based index in grid (x-major, then y) traversal order. `area_km2`
+        is the *intersection* area (tile ∩ polygon), not the full tile area.
+    """
+    minx, miny, maxx, maxy = polygon_projected.bounds
+    tiles: list[dict] = []
+    tile_id = 0
+    x = math.floor(minx / tile_size_m) * tile_size_m
+    while x < maxx:
+        y = math.floor(miny / tile_size_m) * tile_size_m
+        while y < maxy:
+            tile_geom = box(x, y, x + tile_size_m, y + tile_size_m)
+            if tile_geom.intersects(polygon_projected):
+                inter = tile_geom.intersection(polygon_projected)
+                if not inter.is_empty and inter.area > _MIN_TILE_INTERSECTION_AREA_M2:
+                    tiles.append(
+                        {
+                            "tile_id": tile_id,
+                            "geometry": tile_geom,
+                            "area_km2": inter.area / 1_000_000,
+                        }
+                    )
+                    tile_id += 1
+            y += tile_size_m
+        x += tile_size_m
+    return tiles
+
+
+def _graph_from_bbox(ox, bounds: tuple[float, float, float, float], network_type: str):
+    """`osmnx.graph_from_bbox` across the argument-order change between
+    OSMnx versions (tuple `(west, south, east, north)` vs. positional
+    `north, south, east, west`)."""
+
+    west, south, east, north = bounds
+    try:
+        return ox.graph_from_bbox(
+            (west, south, east, north),
+            network_type=network_type,
+            simplify=True,
+            retain_all=True,
+        )
+    except TypeError:
+        return ox.graph_from_bbox(
+            north, south, east, west, network_type=network_type, simplify=True, retain_all=True
+        )
+
+
+def fetch_network_tiled(
+    polygon: shapely.geometry.base.BaseGeometry,
+    polygon_crs: str,
+    *,
+    network_type: str = "drive",
+    tile_size_m: float = 10_000.0,
+    target_crs: str | None = None,
+    cache_dir: str | Path | None = None,
+    on_tile_progress: Callable[[dict], None] | None = None,
+) -> nx.MultiDiGraph:
+    """Fetch a large-area OSM network tile-by-tile and compose it into one graph.
+
+    Promotes `fetch_tiles` (+ its inner `graph_from_bbox`) from
+    `riyadh_city_tiled_prepare.py`: covers `polygon` with a `tile_size_m` grid
+    (via `tile_polygon`), fetches (or loads from `cache_dir`, if given) each
+    tile's OSM graph, and composes every non-empty tile graph into one via
+    `networkx.compose_all`. Per-tile progress/errors are reported through
+    `on_tile_progress` (a plain callback) instead of writing a progress JSON
+    file directly, so this stays a pure library function — callers that want
+    the old JSON-progress-file behaviour can pass a callback that appends to
+    a list and writes it out themselves.
+
+    A tile that raises while fetching does not abort the whole call — its
+    error is reported via `on_tile_progress` (`status: "error"`) and fetching
+    continues with the remaining tiles, matching the source script's
+    resilience against a single flaky Overpass request. The overall call
+    only raises if *no* tile yielded a non-empty graph.
+
+    Requires `osmnx` (`aperta[osm]`), imported lazily.
+
+    Args:
+        polygon: shapely (multi)polygon describing the fetch area.
+        polygon_crs: CRS of `polygon` (e.g. `'EPSG:4326'`).
+        network_type: passed through to `osmnx.graph_from_bbox` for every
+            tile — `'drive'` (default), `'walk'`, `'bike'`, `'all'`, etc.
+        tile_size_m: edge length of each square tile, in metres. Tiling
+            happens in `target_crs` if given, else a default metric working
+            CRS (`EPSG:3857`) used only for the grid math.
+        target_crs: optional CRS to project the final composed graph to.
+            `None` keeps OSMnx's native EPSG:4326.
+        cache_dir: optional directory for per-tile `.graphml` caching. When
+            given, an existing `tile_{tile_id:04d}.graphml` is loaded instead
+            of re-fetching, and newly-fetched tiles are saved there — the
+            same "first run hits Overpass, later runs are fast" pattern the
+            source script used, without hardcoding a path.
+        on_tile_progress: optional callback invoked once per tile with a
+            `{"tile_id", "index", "tile_count", "bounds_wgs84", "status",
+            ...}` dict (`status` is `"loaded"`, `"fetched"`, or `"error"`;
+            `"error"` reports also carries the exception `repr`).
+
+    Returns:
+        `networkx.MultiDiGraph` — the composed tile graphs, reprojected to
+        `target_crs` if given.
+
+    Raises:
+        ValueError: `polygon` produced no tiles (check `tile_size_m` and the
+            polygon's extent).
+        RuntimeError: no tile yielded a non-empty graph.
+    """
+    ox = _require_osmnx()
+
+    tiling_crs = target_crs if target_crs is not None else "EPSG:3857"
+    polygon_projected = gpd.GeoSeries([polygon], crs=polygon_crs).to_crs(tiling_crs).iloc[0]
+    tiles = tile_polygon(polygon_projected, tile_size_m)
+    if not tiles:
+        raise ValueError(
+            "`polygon` produced no tiles — check `tile_size_m` and `polygon`'s extent."
+        )
+    tile_bounds_wgs84 = gpd.GeoSeries(
+        [tile["geometry"] for tile in tiles], crs=tiling_crs
+    ).to_crs("EPSG:4326")
+
+    cache_path = Path(cache_dir) if cache_dir is not None else None
+    if cache_path is not None:
+        cache_path.mkdir(parents=True, exist_ok=True)
+
+    graphs = []
+    for index, (tile, bounds_geom) in enumerate(zip(tiles, tile_bounds_wgs84, strict=True), 1):
+        bounds_wgs84 = tuple(map(float, bounds_geom.bounds))
+        graphml_path = (
+            cache_path / f"tile_{tile['tile_id']:04d}.graphml" if cache_path is not None else None
+        )
+        report: dict = {
+            "tile_id": tile["tile_id"],
+            "index": index,
+            "tile_count": len(tiles),
+            "bounds_wgs84": bounds_wgs84,
+        }
+        try:
+            if graphml_path is not None and graphml_path.exists():
+                graph = ox.load_graphml(graphml_path)
+                report["status"] = "loaded"
+            else:
+                graph = _graph_from_bbox(ox, bounds_wgs84, network_type)
+                if graphml_path is not None:
+                    ox.save_graphml(graph, graphml_path)
+                report["status"] = "fetched"
+            report["nodes"] = graph.number_of_nodes()
+            report["edges"] = graph.number_of_edges()
+            if graph.number_of_nodes() > 0:
+                graphs.append(graph)
+        except Exception as exc:  # reported via on_tile_progress; other tiles still proceed
+            report["status"] = "error"
+            report["error"] = repr(exc)
+        if on_tile_progress is not None:
+            on_tile_progress(report)
+
+    if not graphs:
+        raise RuntimeError("No OSM tile graphs were fetched for the requested polygon.")
+    graph = nx.compose_all(graphs)
     if target_crs is not None:
         graph = ox.project_graph(graph, to_crs=target_crs)
     return graph

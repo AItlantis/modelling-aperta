@@ -1,21 +1,30 @@
 """Tests for `aperta.osm_helpers` — the pure-logic helpers (category-map
 parsing + POI categorisation). The end-to-end `fetch_pois` / `fetch_network`
 wrappers require osmnx + network access; they're exercised by the Swiss
-prep notebook rather than unit-tested here.
+prep notebook rather than unit-tested here. This file also covers the new
+lazy-import wrappers with stubbed `osmnx` objects, so no live network calls
+are needed.
 
 Run with:
     python -m unittest tests.test_osm_helpers
 """
 
+import sys
 import unittest
+from unittest import mock
 
 import geopandas as gpd
+import networkx as nx
 import pandas as pd
-from shapely.geometry import Point
+from shapely.geometry import LineString, Point, box
 
 from aperta.osm_helpers import (
+    bbox_to_polygon,
     categorize_pois,
+    fetch_road_network_components,
+    fetch_traffic_signals,
     osm_tag_query_for_categories,
+    tile_polygon,
 )
 
 # ---------------------------------------------------------------------------
@@ -90,6 +99,97 @@ class OsmTagQueryTestCase(unittest.TestCase):
     def test_missing_colon_raises(self):
         with self.assertRaisesRegex(ValueError, "'key:value'"):
             osm_tag_query_for_categories({"bad": [("no_colon_here", 1.0)]})
+
+
+class BboxToPolygonTestCase(unittest.TestCase):
+    def test_bbox_order(self):
+        poly = bbox_to_polygon(north=5.0, south=1.0, east=7.0, west=2.0)
+        self.assertEqual(poly.bounds, (2.0, 1.0, 7.0, 5.0))
+
+    def test_bbox_area(self):
+        poly = bbox_to_polygon(north=4.0, south=1.0, east=6.0, west=2.0)
+        self.assertEqual(poly.area, 12.0)
+
+    def test_inverted_bounds_raise(self):
+        with self.assertRaisesRegex(ValueError, "north"):
+            bbox_to_polygon(north=1.0, south=2.0, east=6.0, west=2.0)
+        with self.assertRaisesRegex(ValueError, "east"):
+            bbox_to_polygon(north=4.0, south=1.0, east=2.0, west=6.0)
+
+
+class _OsmnxStub:
+    def __init__(self):
+        self.graph_calls = []
+        self.feature_calls = []
+        self.project_calls = []
+
+    def graph_from_polygon(self, polygon, **kwargs):
+        self.graph_calls.append((polygon, kwargs))
+        graph = nx.MultiDiGraph()
+        graph.add_edge(1, 2, length=1.0)
+        graph.add_edge(2, 3, length=1.0)
+        graph.add_edge(10, 11, length=1.0)
+        return graph
+
+    def features_from_polygon(self, polygon, tags):
+        self.feature_calls.append((polygon, tags))
+        return gpd.GeoDataFrame(
+            {
+                "highway": ["traffic_signals", "traffic_signals"],
+                "name": ["keep", "drop"],
+                "geometry": [Point(0, 0), LineString([(0, 0), (1, 1)])],
+            },
+            crs="EPSG:4326",
+        )
+
+    def project_graph(self, graph, to_crs):
+        self.project_calls.append((graph, to_crs))
+        graph.graph["projected_to"] = to_crs
+        return graph
+
+
+class FetchWrapperTestCase(unittest.TestCase):
+    def test_fetch_road_network_components_uses_lazy_osmnx(self):
+        stub = _OsmnxStub()
+        with mock.patch.dict(sys.modules, {"osmnx": stub}):
+            graph, components = fetch_road_network_components(
+                north=5.0,
+                south=1.0,
+                east=7.0,
+                west=2.0,
+                target_crs="EPSG:3857",
+            )
+        self.assertEqual(len(stub.graph_calls), 1)
+        polygon, kwargs = stub.graph_calls[0]
+        self.assertEqual(polygon.bounds, (2.0, 1.0, 7.0, 5.0))
+        self.assertTrue(kwargs["retain_all"])
+        self.assertEqual(kwargs["network_type"], "drive")
+        self.assertEqual(kwargs["simplify"], True)
+        self.assertEqual(len(stub.project_calls), 1)
+        self.assertEqual(graph.graph["projected_to"], "EPSG:3857")
+        self.assertEqual([c.number_of_nodes() for c in components], [3, 2])
+
+    def test_fetch_traffic_signals_filters_and_projects(self):
+        stub = _OsmnxStub()
+        with mock.patch.dict(sys.modules, {"osmnx": stub}):
+            signals = fetch_traffic_signals(
+                north=5.0,
+                south=1.0,
+                east=7.0,
+                west=2.0,
+                target_crs="EPSG:3857",
+            )
+        self.assertEqual(len(stub.feature_calls), 1)
+        polygon, tags = stub.feature_calls[0]
+        self.assertEqual(polygon.bounds, (2.0, 1.0, 7.0, 5.0))
+        self.assertEqual(tags, {"highway": ["traffic_signals"]})
+        self.assertEqual(list(signals["name"]), ["keep"])
+        self.assertEqual(signals.crs.to_string(), "EPSG:3857")
+
+    def test_missing_osmnx_raises_helpful_error(self):
+        with mock.patch.dict(sys.modules, {"osmnx": None}):
+            with self.assertRaisesRegex(ImportError, "aperta\\[osm\\]"):
+                fetch_traffic_signals(north=5.0, south=1.0, east=7.0, west=2.0)
 
 
 # ---------------------------------------------------------------------------
@@ -196,6 +296,54 @@ class CategorizePoisTestCase(unittest.TestCase):
         self.assertEqual(len(out), len(toy))
         for c in toy.columns:
             self.assertIn(c, out.columns)
+
+
+# ---------------------------------------------------------------------------
+# tile_polygon
+# ---------------------------------------------------------------------------
+
+
+class TilePolygonTestCase(unittest.TestCase):
+    """`tile_polygon` covers a polygon with a `tile_size_m` grid, keeping
+    only tiles whose intersection area exceeds the 1,000,000 m2 guard.
+    Pure geometry - no osmnx / live fetch involved."""
+
+    def test_full_coverage_grid_tile_count_and_ids(self):
+        polygon = box(0, 0, 20_000, 20_000)
+        tiles = tile_polygon(polygon, tile_size_m=10_000.0)
+        self.assertEqual(len(tiles), 4)
+        self.assertEqual([t["tile_id"] for t in tiles], [0, 1, 2, 3])
+
+    def test_area_km2_matches_full_tile_when_fully_covered(self):
+        polygon = box(0, 0, 20_000, 20_000)
+        tiles = tile_polygon(polygon, tile_size_m=10_000.0)
+        for tile in tiles:
+            self.assertAlmostEqual(tile["area_km2"], 100.0)
+
+    def test_partial_overlap_area_is_intersection_not_full_tile(self):
+        """Half-covered tile reports the smaller intersection area."""
+        polygon = box(0, 0, 5_000, 10_000)
+        tiles = tile_polygon(polygon, tile_size_m=10_000.0)
+        self.assertEqual(len(tiles), 1)
+        self.assertAlmostEqual(tiles[0]["area_km2"], 50.0)
+
+    def test_sliver_overlap_below_guard_is_dropped(self):
+        """Overlap below 1,000,000 m2 is excluded entirely."""
+        polygon = box(0, 0, 900, 900)
+        tiles = tile_polygon(polygon, tile_size_m=10_000.0)
+        self.assertEqual(tiles, [])
+
+    def test_geometry_is_grid_aligned_box(self):
+        polygon = box(0, 0, 10_000, 10_000)
+        tiles = tile_polygon(polygon, tile_size_m=10_000.0)
+        self.assertEqual(len(tiles), 1)
+        self.assertEqual(tiles[0]["geometry"].bounds, (0.0, 0.0, 10_000.0, 10_000.0))
+
+    def test_negative_origin_bounds_handled(self):
+        """Tiling floors to the grid even for negative coordinates."""
+        polygon = box(-5_000, -5_000, 5_000, 5_000)
+        tiles = tile_polygon(polygon, tile_size_m=10_000.0)
+        self.assertEqual(len(tiles), 4)
 
 
 if __name__ == "__main__":

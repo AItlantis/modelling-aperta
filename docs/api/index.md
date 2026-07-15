@@ -20,6 +20,7 @@ scaffold.
 | `geo_processing` | Geometry helpers — H3 grids, line bearings, KDTree-based buffer aggregations, raster sampling. |
 | `geo_mapping` | Spatial-join wrappers between points, polygons, and filtered lines. |
 | `osm_helpers` | OSM data fetching + per-edge categorization via `osmnx`. Requires `aperta[osm]`. |
+| `insee_helpers` | INSEE Melodi catalog/data/range helpers. Requires `aperta[insee]`. |
 | `topography` | Copernicus GLO-30 DEM download + raster sampling. Requires `aperta[topo]`. |
 | `visualization` | Plot helpers — choropleth panels, multi-panel comparisons, per-edge `LineCollection` rendering, styled colorbars. |
 | `errors` | aperta-specific exception types. |
@@ -57,6 +58,7 @@ geo_processing
 geo_mapping
 network_processing
 osm_helpers
+insee_helpers
 topography
 ```
 

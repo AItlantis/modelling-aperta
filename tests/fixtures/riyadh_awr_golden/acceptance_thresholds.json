@@ -1,0 +1,8 @@
+{
+  "sections_exact": 13,
+  "lane_connectors_exact": 76,
+  "nodes_exact": 5,
+  "max_duplicate_multiplicity": 0,
+  "max_short_sections": 0,
+  "max_endpoint_near_overlaps": 1
+}

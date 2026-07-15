@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "gpkg_path": "output/tiny_2node_1link.gpkg",
+  "layers": {
+    "nodes": "nodes",
+    "links": "links"
+  },
+  "fields": {
+    "nodes": {
+      "id": "node_id",
+      "name": "name"
+    },
+    "links": {
+      "id": "link_id",
+      "name": "name",
+      "from_node": "from_node",
+      "to_node": "to_node",
+      "road_type": "road_type",
+      "lanes": "lanes",
+      "speed": "speed_kmh",
+      "capacity": "capacity",
+      "direction": "direction"
+    }
+  },
+  "direction_values": {
+    "single": "1",
+    "single_inverse": "-1",
+    "dual": "2"
+  },
+  "defaults": {
+    "lane_width": 3.5,
+    "capacity_per_lane": false,
+    "avoid_section_overlap": true,
+    "make_node_space": true
+  },
+  "aimsun": {
+    "importer_type": null,
+    "_importer_type_comment": "Leave null until the exact importer type string is confirmed in the target Aimsun environment.",
+    "adapter": {
+      "callable": null,
+      "_callable_comment": "Optional lazy adapter entry point in 'module:function' form, imported only with --run-aimsun."
+    }
+  }
+}

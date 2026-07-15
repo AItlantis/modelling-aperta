@@ -42,11 +42,12 @@ without churn.
 """
 
 from collections import defaultdict
-from typing import Callable, Literal, cast
+from typing import Callable, Iterable, Literal, cast
 
 import networkx as nx
 import numpy as np
 import pandas as pd
+from shapely.geometry import Point
 
 from aperta.errors import DataError
 
@@ -1043,3 +1044,328 @@ def aggregate_edges_to_nodes(
             else:
                 out[n] = float(_agg(arr))
     return pd.Series(out, name="node_value")
+
+
+def _component_view(graph: nx.Graph, directedness: Directedness) -> nx.Graph:
+    """View used for component discovery under the requested directedness."""
+    if directedness == "undirected":
+        return graph.to_undirected(as_view=True) if graph.is_directed() else graph
+    if not graph.is_directed():
+        raise ValueError(
+            "`directedness='directed_scc'` requires a directed input graph; "
+            "got an undirected graph."
+        )
+    return graph
+
+
+def connected_component_stats(
+    graph: nx.Graph,
+    *,
+    directedness: Directedness = "undirected",
+) -> pd.DataFrame:
+    """Return per-component node / edge counts for the graph.
+
+    The returned frame is ordered from largest to smallest component and is
+    indexed by `component_id` (0 = largest component). Counts and shares are
+    computed against the full input graph, while component membership is
+    determined using the requested `directedness`.
+    """
+    comp_graph = _component_view(graph, directedness)
+    if directedness == "undirected":
+        components = nx.connected_components(comp_graph)
+    else:
+        components = nx.strongly_connected_components(comp_graph)
+
+    total_nodes = graph.number_of_nodes()
+    total_edges = graph.number_of_edges()
+    rows: list[dict] = []
+    for component_id, nodes in enumerate(sorted(components, key=len, reverse=True)):
+        subgraph = graph.subgraph(nodes)
+        n_nodes = len(nodes)
+        n_edges = subgraph.number_of_edges()
+        rows.append(
+            {
+                "component_id": component_id,
+                "n_nodes": n_nodes,
+                "n_edges": n_edges,
+                "node_share": (n_nodes / total_nodes) if total_nodes else 0.0,
+                "edge_share": (n_edges / total_edges) if total_edges else 0.0,
+                "is_largest": component_id == 0,
+            }
+        )
+
+    if not rows:
+        return pd.DataFrame(
+            columns=["n_nodes", "n_edges", "node_share", "edge_share", "is_largest"]
+        ).rename_axis("component_id")
+    return pd.DataFrame.from_records(rows).set_index("component_id")
+
+
+def _edge_id_samples(graph: nx.Graph, edge_fields: Iterable[str], sample_size: int) -> dict[str, list]:
+    """Collect representative missing-edge samples per field."""
+    fields = list(edge_fields)
+    samples: dict[str, list] = {}
+    if sample_size <= 0:
+        return {field: [] for field in fields}
+
+    is_multi = graph.is_multigraph()
+    if is_multi:
+        edge_iter = list(graph.edges(keys=True, data=True))
+        for field in fields:
+            missing = [
+                (u, v, k)
+                for u, v, k, data in edge_iter
+                if _is_missing_edge_value(data.get(field, None))
+            ]
+            samples[field] = missing[:sample_size]
+    else:
+        edge_iter = list(graph.edges(data=True))
+        for field in fields:
+            missing = [
+                (u, v)
+                for u, v, data in edge_iter
+                if _is_missing_edge_value(data.get(field, None))
+            ]
+            samples[field] = missing[:sample_size]
+    return samples
+
+
+def _is_missing_edge_value(value) -> bool:
+    """Return True for absent/null scalar edge-attribute values."""
+    if value is None:
+        return True
+    if isinstance(value, (list, tuple, set, dict, np.ndarray)):
+        return False
+    try:
+        return bool(pd.isna(value))
+    except TypeError:
+        return False
+
+
+def missing_edge_field_audit(
+    graph: nx.Graph,
+    edge_fields: Iterable[str],
+    *,
+    sample_size: int = 5,
+) -> pd.DataFrame:
+    """Audit edge fields and report how many edges are missing each one.
+
+    The sample column preserves multigraph edge keys when present, so callers
+    can identify the exact missing edges in a `MultiGraph` / `MultiDiGraph`.
+    """
+    fields = [edge_fields] if isinstance(edge_fields, str) else list(edge_fields)
+    samples = _edge_id_samples(graph, fields, sample_size)
+    total_edges = graph.number_of_edges()
+    if not fields:
+        return pd.DataFrame(
+            columns=["missing_count", "present_count", "missing_share", "sample_edge_ids"]
+        ).rename_axis("edge_field")
+    rows = []
+    for field in fields:
+        if graph.is_multigraph():
+            missing_count = sum(
+                1
+                for _, _, _, data in graph.edges(keys=True, data=True)
+                if _is_missing_edge_value(data.get(field, None))
+            )
+        else:
+            missing_count = sum(
+                1
+                for _, _, data in graph.edges(data=True)
+                if _is_missing_edge_value(data.get(field, None))
+            )
+        rows.append(
+            {
+                "edge_field": field,
+                "missing_count": missing_count,
+                "present_count": total_edges - missing_count,
+                "missing_share": (missing_count / total_edges) if total_edges else 0.0,
+                "sample_edge_ids": samples[field],
+            }
+        )
+    return pd.DataFrame.from_records(rows).set_index("edge_field")
+
+
+def signalized_junction_summary(
+    graph: nx.Graph,
+    *,
+    signal_flag: str = "is_traffic_signal",
+    intersection_flags: tuple[str, ...] = ("is_t_junction", "is_4way"),
+) -> pd.Series:
+    """Summarize how many intersections carry a signal flag."""
+    total_nodes = graph.number_of_nodes()
+    signal_nodes = 0
+    intersection_nodes = 0
+    signalized_intersections = 0
+    rows: dict[str, int | float | str | tuple[str, ...]] = {
+        "signal_flag": signal_flag,
+        "intersection_flags": intersection_flags,
+    }
+
+    for flag in intersection_flags:
+        rows[f"n_{flag}"] = 0
+        rows[f"n_signalized_{flag}"] = 0
+
+    for _, data in graph.nodes(data=True):
+        is_signal = bool(data.get(signal_flag, 0))
+        is_intersection = False
+        if is_signal:
+            signal_nodes += 1
+        for flag in intersection_flags:
+            flag_value = bool(data.get(flag, 0))
+            if flag_value:
+                rows[f"n_{flag}"] += 1
+                is_intersection = True
+                if is_signal:
+                    rows[f"n_signalized_{flag}"] += 1
+        if is_intersection:
+            intersection_nodes += 1
+            if is_signal:
+                signalized_intersections += 1
+
+    rows["n_nodes"] = total_nodes
+    rows["n_signalized_nodes"] = signal_nodes
+    rows["signalized_node_share"] = (signal_nodes / total_nodes) if total_nodes else 0.0
+    rows["n_intersection_nodes"] = intersection_nodes
+    rows["n_signalized_intersection_nodes"] = signalized_intersections
+    rows["n_signalized_intersections"] = signalized_intersections
+    rows["n_signalized_non_intersection_nodes"] = signal_nodes - signalized_intersections
+    rows["signalized_intersection_share"] = (
+        (signalized_intersections / intersection_nodes) if intersection_nodes else 0.0
+    )
+    return pd.Series(rows, name="signalized_junction_summary")
+
+
+def network_validation_summary(
+    graph: nx.Graph,
+    *,
+    directedness: Directedness = "undirected",
+    required_edge_fields: Iterable[str] = ("highway", "length", "geometry"),
+    sample_size: int = 5,
+    signal_flag: str = "is_traffic_signal",
+    intersection_flags: tuple[str, ...] = ("is_t_junction", "is_4way"),
+) -> pd.Series:
+    """Compact read-only summary of component, edge-field, and signal checks."""
+    component_stats = connected_component_stats(graph, directedness=directedness)
+    edge_audit = missing_edge_field_audit(graph, required_edge_fields, sample_size=sample_size)
+    signal_summary = signalized_junction_summary(
+        graph, signal_flag=signal_flag, intersection_flags=intersection_flags
+    )
+
+    summary: dict[str, object] = {
+        "n_nodes": graph.number_of_nodes(),
+        "n_edges": graph.number_of_edges(),
+        "directedness": directedness,
+        "n_components": int(len(component_stats)),
+    }
+    if not component_stats.empty:
+        largest = component_stats.iloc[0]
+        summary.update(
+            {
+                "largest_component_n_nodes": int(largest["n_nodes"]),
+                "largest_component_n_edges": int(largest["n_edges"]),
+                "largest_component_node_share": float(largest["node_share"]),
+                "largest_component_edge_share": float(largest["edge_share"]),
+            }
+        )
+    else:
+        summary.update(
+            {
+                "largest_component_n_nodes": 0,
+                "largest_component_n_edges": 0,
+                "largest_component_node_share": 0.0,
+                "largest_component_edge_share": 0.0,
+            }
+        )
+
+    if edge_audit.empty:
+        summary["n_missing_edge_fields"] = 0
+        summary["missing_edge_fields"] = []
+        summary["missing_edge_field_missing_counts"] = {}
+        summary["missing_edge_field_sample_edge_ids"] = {}
+    else:
+        missing_mask = edge_audit["missing_count"] > 0
+        summary["n_missing_edge_fields"] = int(missing_mask.sum())
+        summary["missing_edge_fields"] = edge_audit.index[missing_mask].tolist()
+        summary["missing_edge_field_missing_counts"] = edge_audit["missing_count"].to_dict()
+        summary["missing_edge_field_sample_edge_ids"] = edge_audit["sample_edge_ids"].to_dict()
+
+    for key, value in signal_summary.items():
+        if key in {"signal_flag", "intersection_flags"}:
+            summary[key] = value
+        else:
+            summary[f"signal_{key}"] = value
+    return pd.Series(summary, name="network_validation_summary")
+
+
+def filter_graph_to_polygon(graph: nx.Graph, polygon) -> nx.Graph:
+    """Drop nodes whose `(x, y)` falls outside `polygon`, mutating `graph` in place.
+
+    Promotes `filter_to_boundary` from `riyadh_city_tiled_prepare.py`: OSM
+    tile composition (`nx.compose_all` over a fetched tile grid) merges in
+    nodes slightly outside the requested boundary — tiles necessarily
+    overlap the boundary at their edges — so the merged graph needs an
+    explicit clip before use. Removing nodes can leave self-loop edges
+    behind (an edge whose other endpoint was a now-removed node, on a node
+    that itself survives via a different edge); these are dropped too,
+    matching the source script's behaviour.
+
+    OSM-agnostic beyond the `x`/`y` node-attribute convention: works on any
+    graph, not just OSMnx output, as long as nodes carry `x`/`y` in the same
+    CRS as `polygon`.
+
+    Args:
+        graph: graph whose nodes carry `x` / `y` attributes (typically
+            EPSG:4326 lon/lat OSMnx-style coordinates — caller's
+            responsibility to keep `graph` and `polygon` in the same CRS).
+        polygon: shapely (multi)polygon geometry. A node is kept when
+            `polygon.covers(Point(x, y))`.
+
+    Returns:
+        `graph`, mutated in place: nodes outside `polygon` removed, then any
+        resulting self-loop edges removed.
+    """
+    outside = [
+        node_id
+        for node_id, data in graph.nodes(data=True)
+        if not polygon.covers(Point(float(data["x"]), float(data["y"])))
+    ]
+    graph.remove_nodes_from(outside)
+    # Materialize to a `list(...)` before `remove_edges_from` — iterating
+    # `nx.selfloop_edges` while it backs the removal raises "dictionary
+    # changed size during iteration" (a real bug the initial `filter_to_boundary`
+    # source script had; later driver scripts fixed it the same way).
+    if graph.is_multigraph():
+        graph.remove_edges_from(list(nx.selfloop_edges(graph, keys=True)))
+    else:
+        graph.remove_edges_from(list(nx.selfloop_edges(graph)))
+    return graph
+
+
+def largest_weakly_connected_subgraph(graph: nx.Graph) -> nx.Graph:
+    """Return the largest (weakly-)connected component of `graph` as a subgraph.
+
+    Promotes the `sorted(nx.weakly_connected_components(graph), key=len,
+    reverse=True)[0]` idiom duplicated across every OSM-to-Aimsun GeoPackage
+    driver script (`riyadh_city_tiled_prepare.py`, `riyadh_small_prepare.py`,
+    `riyadh_small_build_full.py`) as the "trim the merged/fetched graph down
+    to one connected network before building Aimsun sections" step. For a
+    directed graph, "connected" means weakly connected (the standard notion
+    for a fetched/merged OSM road graph, where lane direction shouldn't
+    fragment an otherwise-connected street network); for an undirected
+    graph, ordinary connectivity is used.
+
+    Args:
+        graph: any networkx graph (directed or undirected, multi or not).
+
+    Returns:
+        A copy of the subgraph induced by the largest component's nodes
+        (empty graph of the same type if `graph` has no nodes).
+    """
+    if graph.is_directed():
+        components = sorted(nx.weakly_connected_components(graph), key=len, reverse=True)
+    else:
+        components = sorted(nx.connected_components(graph), key=len, reverse=True)
+    if not components:
+        return graph.subgraph(()).copy()
+    return graph.subgraph(components[0]).copy()
