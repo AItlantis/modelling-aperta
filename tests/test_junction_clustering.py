@@ -70,6 +70,19 @@ class ClusterJunctionsTest(unittest.TestCase):
         clusters = cluster_junctions(nodes, ClusterConfig(proximity_m=50))
         self.assertEqual(len(clusters), 2)
 
+    def test_transitive_merge_does_not_cross_grade_boundary(self) -> None:
+        # A-B and B-C are close, but A and C are explicit grade-separated nodes.
+        nodes = _nodes([
+            _node("a", 0, 0, level="0"),
+            _node("b", 5, 0),
+            _node("c", 10, 0, level="1"),
+        ])
+        clusters = cluster_junctions(nodes, ClusterConfig(proximity_m=6))
+        memberships = [set(cluster.member_source_nodes) for cluster in clusters]
+        self.assertEqual(len(clusters), 2)
+        self.assertIn({"a", "b"}, memberships)
+        self.assertIn({"c"}, memberships)
+
     def test_bridge_over_road_not_merged(self) -> None:
         nodes = _nodes([
             _node("n1", 0, 0, bridge="yes"),

@@ -18,17 +18,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from aperta.junction_clustering import ClusterConfig, cluster_junctions
 from aperta.network_entities import (
     CarriagewayGroup,
-    CarriagewayClass,
     DirectedSegment,
-    JunctionCluster,
-    JunctionType,
 )
 from aperta.network_identity import (
     carriageway_group_id,
     directed_segment_id,
-    junction_cluster_id,
     source_way_id,
 )
 from aperta.network_package import NetworkEvidencePackage, SourceSnapshot
@@ -66,6 +63,7 @@ def build_package(
     road_type_col: str = "road_type",
     lanes_col: str = "lanes",
     direction_col: str = "direction",
+    junction_config: ClusterConfig | None = None,
 ) -> NetworkEvidencePackage:
     """Assemble a canonical package from links/nodes (+ optional classifications).
 
@@ -83,23 +81,16 @@ def build_package(
 
     snapshot = source_snapshot or SourceSnapshot(crs_working=crs_working)
 
-    # --- junctions: one per node ---------------------------------------------
-    junctions: list[JunctionCluster] = []
+    # --- junctions: cluster nearby source nodes under grade guards -----------
+    junctions = cluster_junctions(
+        nodes,
+        config=junction_config,
+        id_col=node_id_col,
+    )
     node_to_junction: dict[str, str] = {}
-    for _, row in nodes.iterrows():
-        node_id = str(row[node_id_col])
-        jid = junction_cluster_id([node_id])
-        node_to_junction[node_id] = jid
-        geom = row.geometry
-        junctions.append(
-            JunctionCluster(
-                junction_id=jid,
-                member_source_nodes=[node_id],
-                anchor_wkt=_wkt(geom),
-                junction_type=JunctionType.INTERSECTION,
-                confidence=1.0,
-            )
-        )
+    for junction in junctions:
+        for node_id in junction.member_source_nodes:
+            node_to_junction[node_id] = junction.junction_id
 
     # --- segments: one per link ----------------------------------------------
     segments: list[DirectedSegment] = []

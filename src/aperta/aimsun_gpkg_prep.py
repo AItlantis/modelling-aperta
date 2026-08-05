@@ -3,14 +3,14 @@ is written to a GeoPackage for Aimsun import.
 
 These helpers operate on the plain ``links`` / ``nodes`` GeoDataFrames the
 pipeline driver builds (columns ``link_id``, ``from_node``, ``to_node``,
-``name``, ``road_type``, ``lanes``, ``direction`` …). They are Aimsun-free and
+``name``, ``road_type``, ``lanes``, ``direction`` â€¦). They are Aimsun-free and
 unit-testable without a running kernel.
 
 - :func:`collapse_reverse_pairs` fixes the duplicate-carriageway problem
   (docs/FEEDBACK.md I2): OSMnx emits both directed edges ``(u, v, k)`` and
   ``(v, u, k)`` of a two-way street as separate rows, both flagged
-  ``direction="2"`` (dual), so a single physical street imports as two — and,
-  after Aimsun's own dual-carriageway split, four — overlapping sections. This
+  ``direction="2"`` (dual), so a single physical street imports as two â€” and,
+  after Aimsun's own dual-carriageway split, four â€” overlapping sections. This
   collapses each reverse-twin pair to one bidirectional link.
 - :func:`clean_placeholder_names` removes literal ``"nan"`` / ``"None"``
   placeholder strings the driver produces when an OSM name is missing.
@@ -43,7 +43,7 @@ def _parse_key_index(link_id: Any) -> int:
 def _reverse_equal(geom_a: Any, geom_b: Any, tol: float) -> bool:
     """True when ``geom_b`` is ``geom_a`` traversed in the opposite direction.
 
-    Requires matching endpoints (start↔end within ``tol`` metres) AND a matching
+    Requires matching endpoints (startâ†”end within ``tol`` metres) AND a matching
     full path: equal length and either vertex-to-vertex equality or reversed
     path Hausdorff distance within ``tol``. The path check is what distinguishes
     a true reverse twin from a distinct parallel road that merely shares the
@@ -101,6 +101,7 @@ def collapse_reverse_pairs(
     id_col: str = "link_id",
     dual_value: str = "2",
     geom_tol: float = 0.5,
+    preserve_columns: tuple[str, ...] = (),
 ) -> tuple["gpd.GeoDataFrame", dict[str, int]]:
     """Collapse OSMnx reverse-twin dual links into single bidirectional links.
 
@@ -111,7 +112,7 @@ def collapse_reverse_pairs(
     determinism), its direction left at the dual code; the twin is dropped.
 
     Rows that fail any guard are all preserved untouched. This protects genuine
-    divided highways (tagged ``oneway`` → ``direction`` "1"/"-1", never dual)
+    divided highways (tagged ``oneway`` â†’ ``direction`` "1"/"-1", never dual)
     and distinct parallel carriageways between the same nodes (different
     geometry).
 
@@ -134,9 +135,8 @@ def collapse_reverse_pairs(
     from_values = [str(value) for value in links[from_col].to_numpy()]
     to_values = [str(value) for value in links[to_col].to_numpy()]
     direction_values = [str(value) for value in links[direction_col].to_numpy()]
-    id_values = list(links[id_col].to_numpy())
-
-    seen: dict[tuple[tuple[str, str], int], list[int]] = {}
+    # Reverse endpoints and geometry identify twins even when OSMnx edge keys differ.
+    seen: dict[tuple[str, str], list[int]] = {}
     drop_positions: set[int] = set()
     pairs_collapsed = 0
 
@@ -145,7 +145,7 @@ def collapse_reverse_pairs(
             continue
         a = from_values[pos]
         b = to_values[pos]
-        key = (tuple(sorted((a, b))), _parse_key_index(id_values[pos]))
+        key = tuple(sorted((a, b)))
         candidate_positions = seen.setdefault(key, [])
         matched_pos: int | None = None
         for candidate_pos in candidate_positions:
@@ -156,7 +156,7 @@ def collapse_reverse_pairs(
             )
             if reversed_orientation and _reverse_equal(
                 geoms[candidate_pos], geoms[pos], geom_tol
-            ):
+            ) and _preserved_values_equal(links, candidate_pos, pos, preserve_columns):
                 matched_pos = candidate_pos
                 break
         if matched_pos is None:
@@ -187,6 +187,25 @@ def collapse_reverse_pairs(
         "dual_rows_out": dual_out,
     }
     return deduped, stats
+
+
+def _preserved_values_equal(
+    links: "gpd.GeoDataFrame",
+    left: int,
+    right: int,
+    columns: tuple[str, ...],
+) -> bool:
+    """Keep reverse twins separate when a preserved semantic tag differs."""
+    for column in columns:
+        if column not in links.columns:
+            continue
+        left_value = links.iloc[left][column]
+        right_value = links.iloc[right][column]
+        left_text = "" if left_value is None else str(left_value).strip()
+        right_text = "" if right_value is None else str(right_value).strip()
+        if left_text.casefold() != right_text.casefold():
+            return False
+    return True
 
 
 def clean_placeholder_names(

@@ -37,6 +37,8 @@ flag-attribute names) as plain arguments.
 """
 
 from collections import namedtuple
+import hashlib
+import json
 from typing import Callable, Iterable, Literal
 
 import geopandas as gpd
@@ -53,6 +55,50 @@ from shapely.ops import substring
 # Result of `split_edge_at_point`: the new node id + the two child-edge keys.
 # For multigraphs the child key is `(u, v, k)`; for simple graphs `(u, v)`.
 SplitEdgeResult = namedtuple("SplitEdgeResult", "new_node_id child1 child2")
+
+
+def rank_endpoint_snap_candidates(candidates: Iterable[dict]) -> list[dict]:
+    """Sort snap candidates with endpoint/dead-end access first.
+
+    Candidates with incomplete endpoint identity are rejected, not ranked.
+    The returned records include a stable rank and reason for audit output.
+    """
+    usable = []
+    rejected = []
+    for item in candidates:
+        origin = item.get("origin_node_id", item.get("from_node_id"))
+        destination = item.get("destination_node_id", item.get("to_node_id"))
+        if origin in (None, "") or destination in (None, ""):
+            rejected.append(str(item.get("stable_id", item.get("section_id", ""))))
+            continue
+        priority = 0 if item.get("dead_end") or item.get("terminal") else 1 if item.get("endpoint") else 2
+        usable.append((priority, float(item.get("distance", float("inf"))), str(item.get("stable_id", item.get("section_id", ""))), item))
+    usable.sort(key=lambda value: value[:3])
+    result = []
+    for rank, (_, _, _, item) in enumerate(usable, 1):
+        value = dict(item)
+        value.update({
+            "rank": rank,
+            "selection_reason": "dead_end_or_endpoint" if item.get("dead_end") or item.get("terminal") or item.get("endpoint") else "eligible_section",
+            "endpoint_identity": {
+                "origin_node_id": str(item.get("origin_node_id", item.get("from_node_id"))),
+                "destination_node_id": str(item.get("destination_node_id", item.get("to_node_id"))),
+            },
+        })
+        result.append(value)
+    if rejected:
+        result.append({
+            "record_type": "rejected",
+            "rejected_incomplete_endpoint_ids": sorted(item for item in rejected if item),
+            "rejection_reason": "incomplete_endpoint_identity",
+        })
+    return result
+
+
+def snap_resolution_digest(records: Iterable[dict]) -> str:
+    """Hash endpoint snap decisions independently of input ordering."""
+    payload = sorted((dict(item) for item in records), key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")))
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def split_edge_at_point(

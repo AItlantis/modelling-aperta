@@ -102,6 +102,7 @@ def grade_guard_blocks(a: NodeGrade, b: NodeGrade) -> bool:
 class _UnionFind:
     def __init__(self, size: int) -> None:
         self._parent = list(range(size))
+        self._members = [{i} for i in range(size)]
 
     def find(self, i: int) -> int:
         while self._parent[i] != i:
@@ -112,7 +113,12 @@ class _UnionFind:
     def union(self, i: int, j: int) -> None:
         ri, rj = self.find(i), self.find(j)
         if ri != rj:
-            self._parent[max(ri, rj)] = min(ri, rj)
+            root, child = min(ri, rj), max(ri, rj)
+            self._parent[child] = root
+            self._members[root].update(self._members[child])
+
+    def members(self, i: int) -> set[int]:
+        return set(self._members[self.find(i)])
 
 
 def cluster_junctions(
@@ -152,6 +158,15 @@ def cluster_junctions(
         return grade_from_row(row)
 
     uf = _UnionFind(n)
+    node_grades = [node_grade(pos) for pos in range(n)]
+
+    def blocked_by_component(left: int, right: int) -> bool:
+        """Prevent a transitive merge from crossing a grade boundary."""
+        return any(
+            grade_guard_blocks(node_grades[pos_a], node_grades[pos_b])
+            for pos_a in uf.members(left)
+            for pos_b in uf.members(right)
+        )
 
     try:
         sindex = nodes.sindex
@@ -177,7 +192,7 @@ def cluster_junctions(
             if frozenset({ids[pos_a], ids[pos_b]}) in exclusion_pairs:
                 continue
             # HARD guard — proximity proposes, the guard disposes (§8.2).
-            if grade_guard_blocks(node_grade(pos_a), node_grade(pos_b)):
+            if blocked_by_component(pos_a, pos_b):
                 continue
             uf.union(pos_a, pos_b)
 

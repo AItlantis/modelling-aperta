@@ -24,7 +24,7 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from shapely.geometry import LineString, shape
+from shapely.geometry import LineString, Point, shape
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from aperta.run_result import Finding
@@ -38,6 +38,26 @@ class OverlapPair:
     lane_b: int | None
     overlap_area_m2: float
     iou: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class EndpointLaneOverlap:
+    """A lane-footprint overlap between sections incident on one node."""
+    node_id: int | str | None
+    section_a: int | None
+    section_b: int | None
+    lane_a: int | None
+    lane_b: int | None
+    endpoint_a: str
+    endpoint_b: str
+    overlap_area_m2: float
+    outside_node_area_m2: float
+    outside_extent_m: float
+    classification: str = "unexplained_endpoint_intrusion"
+    classification_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -352,6 +372,79 @@ def _node_union(node_features: list[dict] | None):
         return unary_union(polys)
     except Exception:  # pragma: no cover - last-resort repair
         return unary_union([p.buffer(0) for p in polys])
+
+
+def measure_endpoint_lane_overlaps(
+    section_features, lane_features, node_features, *,
+    default_width_m=3.0, endpoint_window_m=20.0, min_overlap_area_m2=0.01,
+):
+    """Measure and classify terminal lane-footprint overlaps at shared nodes.
+
+    Candidates are grouped by node and queried through one STRtree per node.
+    Node interiors are excluded from ``outside_node_area_m2``;
+    ``outside_extent_m`` is the maximum distance from the node polygon to the
+    remaining overlap. Classification is diagnostic only.
+    """
+    from shapely.geometry import LineString, Point, shape
+    from shapely.ops import substring
+    from shapely.strtree import STRtree
+
+    nodes = {}
+    for f in node_features:
+        g = f.get("geometry")
+        if not g:
+            continue
+        n = shape(g)
+        if n.geom_type in ("Polygon", "MultiPolygon") and not n.is_empty:
+            nodes[f.get("properties", {}).get("node_id")] = n.buffer(0) if not n.is_valid else n
+    sections = {f.get("properties", {}).get("section_id"): f.get("properties", {}) for f in section_features}
+    groups = {}
+    for f in lane_features:
+        props = f.get("properties", {}); sec = sections.get(props.get("section_id")); g = f.get("geometry")
+        if not sec or not g or g.get("type") != "LineString":
+            continue
+        line = LineString([(c[0], c[1]) for c in g.get("coordinates", [])])
+        if line.length == 0:
+            continue
+        width = float(props.get("width") or default_width_m)
+        for nid, endpoint, start in ((sec.get("origin_node_id"), "origin", True), (sec.get("destination_node_id"), "destination", False)):
+            if nid not in nodes:
+                continue
+            terminal = substring(line, 0, min(endpoint_window_m, line.length)) if start else substring(line, max(0, line.length-endpoint_window_m), line.length)
+            entry = ({**props, "_node_id": nid, "_endpoint": endpoint, "_section": sec, "_line": terminal}, terminal.buffer(width / 2, cap_style=2))
+            groups.setdefault(nid, []).append(entry)
+
+    results = []
+    for nid, entries in groups.items():
+        tree = STRtree([poly for _, poly in entries])
+        for i, (a, poly_a) in enumerate(entries):
+            for j in tree.query(poly_a):
+                j = int(j)
+                if j <= i:
+                    continue
+                b, poly_b = entries[j]
+                if a.get("section_id") == b.get("section_id"):
+                    continue
+                inter = poly_a.intersection(poly_b)
+                if inter.is_empty or inter.area < min_overlap_area_m2:
+                    continue
+                node = nodes[nid]; outside = inter.difference(node)
+                coords = list(outside.exterior.coords) if outside.geom_type == "Polygon" else []
+                extent = max((node.distance(Point(x, y)) for x, y, *rest in coords), default=0.0)
+                sa, sb = a["_section"], b["_section"]
+                reverse = sa.get("origin_node_id") == sb.get("destination_node_id") and sa.get("destination_node_id") == sb.get("origin_node_id")
+                shared_other = ({sa.get("origin_node_id"), sa.get("destination_node_id")} & {sb.get("origin_node_id"), sb.get("destination_node_id")})
+                terminal_centerline_overlap = a["_line"].intersection(b["_line"]).length
+                if reverse:
+                    classification, reason = "expected_reverse", "sections are opposite directions between the same node pair"
+                elif terminal_centerline_overlap >= 2.0:
+                    classification, reason = "expected_shared_physical_centerline", "terminal centerlines share at least 2 m before diverging"
+                elif shared_other:
+                    classification, reason = "expected_continuation", "sections share another endpoint and form a continuation through the node"
+                else:
+                    classification, reason = "unexplained_endpoint_intrusion", "no reverse, continuation, or shared-centerline relationship"
+                results.append(EndpointLaneOverlap(nid, a.get("section_id"), b.get("section_id"), a.get("lane_index"), b.get("lane_index"), a["_endpoint"], b["_endpoint"], round(inter.area, 3), round(outside.area, 3), round(float(extent), 3), classification, reason))
+    return sorted(results, key=lambda x: (-x.outside_node_area_m2, -x.overlap_area_m2))
 
 
 def find_shared_endpoint_duplicates(

@@ -59,8 +59,19 @@ def _raw_osm_graph() -> nx.MultiDiGraph:
     g.add_node(1, x=46.65, y=24.65)
     g.add_node(2, x=46.66, y=24.65)
     g.add_node(3, x=46.66, y=24.66)
-    g.add_node(4, x=46.65, y=24.66)
-    g.add_edge(1, 2, highway="primary", lanes="2", maxspeed="60", oneway=True, name="Main St")
+    g.add_node(4, x=46.65, y=24.66, highway="mini_roundabout")
+    g.add_edge(
+        1, 2, highway="primary", lanes="2", maxspeed="60", oneway=True, name="Main St",
+        junction="roundabout", ref="M1",
+        **{
+            "lanes:forward": "2",
+            "lanes:backward": "1",
+            "turn:lanes": "left|through",
+            "change:lanes": "yes|no",
+            "access": "yes",
+            "surface": "asphalt",
+        },
+    )
     g.add_edge(2, 3, highway="residential", oneway=False)
     g.add_edge(3, 4, highway="secondary", bridge="yes")
     g.add_edge(4, 1, highway="service", tunnel="yes", layer="-1")
@@ -70,7 +81,7 @@ def _raw_osm_graph() -> nx.MultiDiGraph:
 class DeriveAimsunLinksNodesFromOsmGraphTestCase(unittest.TestCase):
     """`derive_aimsun_links_nodes_from_osm_graph` builds Aimsun-ready
     nodes/links GeoDataFrames from a raw OSMnx-shaped graph (the **derive**
-    path — I3 road-type mapping + Wave-1 lane/speed/direction parsing + I5/I6
+    path â€” I3 road-type mapping + Wave-1 lane/speed/direction parsing + I5/I6
     passthrough columns)."""
 
     def test_emits_exactly_the_import_script_required_columns(self):
@@ -128,6 +139,28 @@ class DeriveAimsunLinksNodesFromOsmGraphTestCase(unittest.TestCase):
         self.assertEqual(int(nodes_gdf["node_id"].duplicated().sum()), 0)
         self.assertTrue((nodes_gdf["node_id"].astype(str).str.strip() != "").all())
 
+    def test_preserves_geometry_review_tags_through_round_trip(self):
+        nodes_gdf, links_gdf = derive_aimsun_links_nodes_from_osm_graph(
+            _raw_osm_graph(), target_crs="EPSG:3857"
+        )
+        row = links_gdf.set_index("osm_highway").loc["primary"]
+        self.assertEqual(row["junction"], "roundabout")
+        self.assertEqual(row["is_roundabout"], 1)
+        self.assertEqual(row["ref"], "M1")
+        self.assertEqual(row["lanes_forward"], 2)
+        self.assertEqual(row["lanes_backward"], 1)
+        self.assertEqual(row["turn_lanes"], "left|through")
+        self.assertEqual(row["change_lanes"], "yes|no")
+        self.assertEqual(row["surface"], "asphalt")
+
+        rebuilt = gpkg_links_nodes_to_graph(links_gdf, nodes_gdf, crs="EPSG:3857")
+        nodes_again, links_again = graph_to_gpkg_frames(rebuilt)
+        row_again = links_again.set_index("osm_highway").loc["primary"]
+        self.assertEqual(row_again["junction"], "roundabout")
+        self.assertEqual(row_again["lanes_forward"], 2)
+        self.assertEqual(row_again["turn_lanes"], "left|through")
+        self.assertEqual(nodes_again.set_index("node_id").loc["4", "is_roundabout"], 1)
+
     def test_write_gpkg_layers_then_validate_gpkg_passes(self):
         nodes_gdf, links_gdf = derive_aimsun_links_nodes_from_osm_graph(
             _raw_osm_graph(), target_crs="EPSG:3857"
@@ -183,7 +216,7 @@ class DeriveAimsunLinksNodesFromOsmGraphTestCase(unittest.TestCase):
 
 class GraphToGpkgFramesPassthroughTestCase(unittest.TestCase):
     """`graph_to_gpkg_frames` must NOT re-derive `road_type` (or
-    `bridge`/`tunnel`/`level`) from raw OSM tags — it is the **passthrough**
+    `bridge`/`tunnel`/`level`) from raw OSM tags â€” it is the **passthrough**
     path and reads whatever is already resolved on the graph, even where
     that diverges from what I3 mapping would produce."""
 
@@ -191,7 +224,7 @@ class GraphToGpkgFramesPassthroughTestCase(unittest.TestCase):
         g = nx.MultiDiGraph(crs="EPSG:3857")
         g.add_node("n1", x=0.0, y=0.0, highway="traffic_signals")
         g.add_node("n2", x=100.0, y=0.0, highway=None)
-        # highway="motorway" maps to "Motorway" via I3 — deliberately give
+        # highway="motorway" maps to "Motorway" via I3 â€” deliberately give
         # this edge a DIFFERENT resolved `road_type` to prove passthrough.
         g.add_edge(
             "n1",
@@ -268,7 +301,7 @@ class ResolveMergedNameTestCase(unittest.TestCase):
         )
 
     def test_preserves_arabic_name(self):
-        arabic_name = "طريق الملك فهد"
+        arabic_name = "Ø·Ø±ÙŠÙ‚ Ø§Ù„Ù…Ù„Ùƒ ÙÙ‡Ø¯"
 
         self.assertEqual(
             resolve_merged_name([None, arabic_name], highway=["service", "primary"]),

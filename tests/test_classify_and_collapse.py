@@ -39,6 +39,63 @@ def _gdf(rows):
 
 
 class ClassifyAndCollapseTest(unittest.TestCase):
+    def test_tanger_duplicate_shapes_collapse_with_distinct_trailing_ids(self) -> None:
+        """Reduced Tanger duplicates collapse despite OSM edge-key suffixes."""
+        links = _gdf([
+            _row("3124_3311_0", "3124", "3311", _line([(0, 0), (100, 0)])),
+            _row("3311_3124_1", "3311", "3124", _line([(100, 0), (0, 0)])),
+            _row("341_345_0", "341", "345", _line([(1000, 0), (1005, 2), (1010, 0)])),
+            _row("345_347_2", "345", "341", _line([(1010, 0), (1005, 2), (1000, 0)])),
+        ])
+
+        deduped, stats, decisions = classify_and_collapse(links)
+
+        self.assertEqual(stats["pairs_collapsed"], 2)
+        self.assertEqual(stats["output_rows"], 2)
+        self.assertEqual({decision.rule_id for decision in decisions}, {"EXACT_DUP_V1"})
+        self.assertEqual(set(deduped["link_id"]), {"3124_3311_0", "341_345_0"})
+
+    def test_protected_pairs_are_retained_by_classify_and_collapse(self) -> None:
+        """Divided, parallel, grade-separated and ambiguous pairs stay intact."""
+        links = _gdf([
+            _row("div_a", "D1", "D2", _line([(0, 100), (100, 100)]), median="yes"),
+            _row("div_b", "D2", "D1", _line([(100, 110), (0, 110)]), median="yes"),
+            _row("par_a", "P1", "P2", _line([(0, 300), (100, 300)])),
+            _row("par_b", "P2", "P1", _line([(100, 300), (50, 340), (0, 300)])),
+            _row("grade_a", "G1", "G2", _line([(0, 500), (100, 500)]), level="0"),
+            _row("grade_b", "G2", "G1", _line([(100, 500), (0, 500)]), level="1"),
+            _row("amb_a", "A1", "A2", _line([(0, 700), (100, 700)])),
+            _row("amb_b", "A2", "A1", _line([(100, 706), (0, 706)])),
+        ])
+
+        deduped, stats, decisions = classify_and_collapse(links)
+
+        self.assertEqual(stats["output_rows"], len(links))
+        self.assertEqual(stats["pairs_collapsed"], 0)
+        self.assertEqual(stats["ambiguous_pairs"], 1)
+        self.assertEqual(stats["class_counts"]["divided_pair"], 1)
+        self.assertEqual(stats["class_counts"]["parallel_distinct"], 2)
+        self.assertEqual(stats["class_counts"]["ambiguous"], 1)
+        self.assertEqual(len(decisions), 4)
+        self.assertEqual(set(deduped["link_id"]), set(links["link_id"]))
+
+    def test_duplicate_survivor_is_deterministic_under_input_order(self) -> None:
+        links = _gdf([
+            _row("B_A_1", "B", "A", _line([(100, 0), (0, 0)])),
+            _row("A_B_0", "A", "B", _line([(0, 0), (100, 0)])),
+        ])
+
+        first, first_stats, first_decisions = classify_and_collapse(links)
+        second, second_stats, second_decisions = classify_and_collapse(links.iloc[::-1])
+
+        self.assertEqual(set(first["link_id"]), {"A_B_0"})
+        self.assertEqual(set(second["link_id"]), {"A_B_0"})
+        self.assertEqual(first_stats, second_stats)
+        self.assertEqual(
+            [decision.decision_id for decision in first_decisions],
+            [decision.decision_id for decision in second_decisions],
+        )
+
     def test_exact_twin_collapses_and_stats_shape(self) -> None:
         links = _gdf([
             _row("A_B_0", "A", "B", _line([(0, 0), (100, 0)]), name="St"),

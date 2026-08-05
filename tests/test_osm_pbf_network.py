@@ -35,7 +35,7 @@ from aperta.osm_pbf_network import (
 )
 
 # ---------------------------------------------------------------------------
-# `osmium` stub — no real osmium install / PBF file needed.
+# `osmium` stub -- no real osmium install / PBF file needed.
 # ---------------------------------------------------------------------------
 
 
@@ -129,6 +129,19 @@ class IsDrivableWayTest(unittest.TestCase):
     def test_other_service_values_kept(self):
         self.assertTrue(is_drivable_way({"highway": "service", "service": "alley"}))
 
+    def test_private_roads_are_excluded_by_default(self):
+        self.assertFalse(is_drivable_way({"highway": "service", "access": "private"}))
+        self.assertFalse(is_drivable_way({"highway": "residential", "access": "private"}))
+
+    def test_private_service_roads_can_be_included_without_service_exceptions(self):
+        self.assertTrue(is_drivable_way({"highway": "service", "access": "private"}, include_private_service_roads=True))
+        for service in ("parking_aisle", "driveway", "drive-through"):
+            self.assertFalse(is_drivable_way({"highway": "service", "service": service, "access": "private"}, include_private_service_roads=True))
+
+    def test_private_local_roads_are_opt_in(self):
+        for highway in ("residential", "unclassified"):
+            self.assertTrue(is_drivable_way({"highway": highway, "access": "private"}, include_private_residential_unclassified_roads=True))
+
     def test_custom_drive_highways_and_excluded_access_respected(self):
         self.assertTrue(
             is_drivable_way(
@@ -158,7 +171,7 @@ class OsmidOfLinkIdTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# split_ways_to_links — reverse-direction splitting at a shared node.
+# split_ways_to_links -- reverse-direction splitting at a shared node.
 # ---------------------------------------------------------------------------
 
 
@@ -179,7 +192,17 @@ class SplitWaysToLinksTest(unittest.TestCase):
             "way_id": 200,
             "node_ids": [2, 4],
             "coords": [(1.0, 0.0), (1.0, 1.0)],
-            "tags": {"highway": "residential"},
+            "tags": {
+                "highway": "residential",
+                "junction": "roundabout",
+                "ref": "R1",
+                "lanes:forward": "2",
+                "lanes:backward": "1",
+                "turn:lanes": "left|through",
+                "change:lanes": "yes|no",
+                "access": "yes",
+                "surface": "asphalt",
+            },
         }
         self.node_counts = Counter({1: 1, 2: 2, 3: 1, 4: 1})
 
@@ -214,6 +237,19 @@ class SplitWaysToLinksTest(unittest.TestCase):
         self.assertEqual(by_id["200_0_1"]["to_node"], "4")
         self.assertEqual(by_id["200_0_1"]["direction"], "2")
 
+    def test_preserves_geometry_review_tags(self):
+        links, _ = split_ways_to_links(
+            [self.way_b], Counter({2: 1, 4: 1}), self.polygon
+        )
+        row = links[0]
+        self.assertEqual(row["junction"], "roundabout")
+        self.assertEqual(row["is_roundabout"], 1)
+        self.assertEqual(row["ref"], "R1")
+        self.assertEqual(row["lanes_forward"], 2)
+        self.assertEqual(row["lanes_backward"], 1)
+        self.assertEqual(row["turn_lanes"], "left|through")
+        self.assertEqual(row["change_lanes"], "yes|no")
+
     def test_node_points_cover_every_endpoint(self):
         _, node_points = split_ways_to_links(
             [self.way_a, self.way_b], self.node_counts, self.polygon
@@ -235,7 +271,7 @@ class SplitWaysToLinksTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# largest_component_records — drops a disconnected island.
+# largest_component_records -- drops a disconnected island.
 # ---------------------------------------------------------------------------
 
 
@@ -269,7 +305,7 @@ class LargestComponentRecordsTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# collect_drive_ways — stubbed osmium, no real PBF file.
+# collect_drive_ways -- stubbed osmium, no real PBF file.
 # ---------------------------------------------------------------------------
 
 
@@ -318,7 +354,7 @@ class ModuleImportsWithoutOsmiumTest(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# join_way_tags_from_pbf — link_id-scheme guard.
+# join_way_tags_from_pbf -- link_id-scheme guard.
 # ---------------------------------------------------------------------------
 
 

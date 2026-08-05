@@ -1,4 +1,4 @@
-"""Tests for `aperta.lane_overlap` (lane-level overlap measurement, §12.3).
+"""Tests for `aperta.lane_overlap` (lane-level overlap measurement, Â§12.3).
 
 Run with:
     python -m unittest tests.test_lane_overlap
@@ -11,6 +11,7 @@ import unittest
 from aperta.lane_overlap import (
     find_duplicate_turns_at_node,
     find_shared_endpoint_duplicates,
+    measure_endpoint_lane_overlaps,
     measure_lane_overlaps,
     overlap_qa_findings,
     summarise_overlaps,
@@ -294,3 +295,29 @@ class OverlapQaFindingsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EndpointLaneOverlapTest(unittest.TestCase):
+    def node(self, nid, r=2, x=0): return {"type":"Feature","geometry":{"type":"Polygon","coordinates":[[[x-r,-r],[x+r,-r],[x+r,r],[x-r,r],[x-r,-r]]]},"properties":{"node_id":nid}}
+    def test_reports_outside_overlap(self):
+        s=[_section(1,"J","A",[(0,0),(30,0)]),_section(2,"J","B",[(0,1),(30,1)])]; l=[_lane(1,0,[(0,0),(30,0)]),_lane(2,0,[(0,1),(30,1)])]
+        r=measure_endpoint_lane_overlaps(s,l,[self.node("J")])[0]; self.assertGreater(r.outside_node_area_m2,0); self.assertGreater(r.outside_extent_m,0)
+    def test_classifies_expected_reverse_pair(self):
+        secs=[_section(1,"J","A",[(0,0),(30,0)]),_section(2,"A","J",[(30,0),(0,0)])]
+        lanes=[_lane(1,0,[(0,0),(30,0)]),_lane(2,0,[(30,0),(0,0)])]
+        result=measure_endpoint_lane_overlaps(secs,lanes,[self.node("J")])[0]
+        self.assertEqual(result.classification,"expected_reverse")
+
+    def test_node_grouping_scales_without_cross_node_pairs(self):
+        import time
+        secs=[]; lanes=[]; nodes=[]
+        for i in range(100):
+            x=i*100.0; nid=f"J{i}"; nodes.append(self.node(nid,x=x))
+            secs.extend([_section(i*2,nid,f"A{i}",[(x,0),(x+30,0)]),_section(i*2+1,nid,f"B{i}",[(x,1),(x+30,1)])])
+            lanes.extend([_lane(i*2,0,[(x,0),(x+30,0)]),_lane(i*2+1,0,[(x,1),(x+30,1)])])
+        started=time.perf_counter(); result=measure_endpoint_lane_overlaps(secs,lanes,nodes); elapsed=time.perf_counter()-started
+        self.assertEqual(len(result),100); self.assertLess(elapsed,2.0)
+
+    def test_subtracts_node_space(self):
+        s=[_section(1,"J","A",[(0,0),(10,0)]),_section(2,"J","B",[(0,.5),(10,.5)])]; l=[_lane(1,0,[(0,0),(10,0)]),_lane(2,0,[(0,.5),(10,.5)])]
+        r=measure_endpoint_lane_overlaps(s,l,[self.node("J",5,x=5)])[0]; self.assertGreater(r.overlap_area_m2,0); self.assertEqual(r.outside_node_area_m2,0)

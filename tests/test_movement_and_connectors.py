@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import unittest
 
-from aperta.connector_curves import CurveGates, generate_connector
+from aperta.connector_curves import CurveGates, generate_connector, validate_bidirectional_pair
 from aperta.network_entities import DirectedSegment, MovementClass
 from aperta.movement_derivation import (
     classify_turn,
@@ -99,6 +99,11 @@ class CompareMovementSetsTest(unittest.TestCase):
 
 
 class ConnectorCurveTest(unittest.TestCase):
+    def test_bidirectional_pair_requires_both_directions(self):
+        validate_bidirectional_pair({"target_id": "s1", "eTo": {"direction": "eTo"}, "eFrom": {"direction": "eFrom"}})
+        with self.assertRaisesRegex(ValueError, "eFrom"):
+            validate_bidirectional_pair({"target_id": "s1", "eTo": {"direction": "eTo"}})
+
     def test_straight_through_connector_passes_gates(self):
         res = generate_connector(
             "conn:1", "mv:1", "lane:a", "lane:b",

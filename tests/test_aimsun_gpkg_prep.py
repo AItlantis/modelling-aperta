@@ -47,6 +47,25 @@ class CollapseReversePairsTest(unittest.TestCase):
         self.assertEqual(deduped.iloc[0]["from_node"], "A")
         self.assertEqual(deduped.iloc[0]["direction"], "2")
 
+    def test_reverse_twin_with_different_osmnx_keys_collapses(self) -> None:
+        links = _links([
+            {"link_id": "A_B_0", "from_node": "A", "to_node": "B", "direction": "2", "geometry": _line([(0.0, 0.0), (100.0, 0.0)])},
+            {"link_id": "B_A_1", "from_node": "B", "to_node": "A", "direction": "2", "geometry": _line([(100.0, 0.0), (0.0, 0.0)])},
+        ])
+        deduped, stats = collapse_reverse_pairs(links)
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(stats["pairs_collapsed"], 1)
+
+    def test_reverse_twin_with_conflicting_pt_tags_is_kept(self) -> None:
+        links = _links([
+            {"link_id": "A_B_0", "from_node": "A", "to_node": "B", "direction": "2",
+             "bus:lanes": "designated|no", "geometry": _line([(0.0, 0.0), (100.0, 0.0)])},
+            {"link_id": "B_A_0", "from_node": "B", "to_node": "A", "direction": "2",
+             "bus:lanes": "no|designated", "geometry": _line([(100.0, 0.0), (0.0, 0.0)])},
+        ])
+        deduped, stats = collapse_reverse_pairs(links, preserve_columns=("bus:lanes",))
+        self.assertEqual(len(deduped), 2)
+        self.assertEqual(stats["pairs_collapsed"], 0)
     def test_oneway_pair_is_not_collapsed(self) -> None:
         links = _links(
             [
@@ -164,8 +183,8 @@ class CleanPlaceholderNamesTest(unittest.TestCase):
             self.assertEqual(cleaned.iloc[0]["name"], "", f"failed for {placeholder!r}")
 
     def test_real_name_untouched(self) -> None:
-        cleaned = clean_placeholder_names(self._one("طريق الملك فهد"))
-        self.assertEqual(cleaned.iloc[0]["name"], "طريق الملك فهد")
+        cleaned = clean_placeholder_names(self._one("Ã˜Â·Ã˜Â±Ã™Å Ã™â€š Ã˜Â§Ã™â€žÃ™â€¦Ã™â€žÃ™Æ’ Ã™ÂÃ™â€¡Ã˜Â¯"))
+        self.assertEqual(cleaned.iloc[0]["name"], "Ã˜Â·Ã˜Â±Ã™Å Ã™â€š Ã˜Â§Ã™â€žÃ™â€¦Ã™â€žÃ™Æ’ Ã™ÂÃ™â€¡Ã˜Â¯")
 
     def test_missing_column_is_noop(self) -> None:
         gdf = self._one("St").drop(columns=["name"])
@@ -175,3 +194,4 @@ class CleanPlaceholderNamesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

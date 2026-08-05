@@ -22,6 +22,15 @@ import pandas as pd
 MELODI_BASE_URL = "https://api.insee.fr/melodi"
 
 
+class MelodiPaginationError(RuntimeError):
+    """A page could not be fetched; no incomplete result is returned."""
+
+    def __init__(self, message: str, *, page: int, pages: list[dict[str, Any]]) -> None:
+        super().__init__(message)
+        self.page = page
+        self.pages = pages
+
+
 def fetch_melodi_catalog(
     *,
     session: Any | None = None,
@@ -89,6 +98,89 @@ def fetch_melodi_dataset(
         base_url=base_url,
         timeout=timeout,
     )
+
+
+def fetch_melodi_dataset_paginated(
+    dataset_id: str,
+    filters: Mapping[str, str | Sequence[str]] | None = None,
+    *,
+    max_result: int = 1000,
+    start_page: int = 1,
+    max_pages: int | None = None,
+    session: Any | None = None,
+    base_url: str = MELODI_BASE_URL,
+    timeout: float = 30,
+) -> dict[str, Any]:
+    """Fetch consecutive Melodi pages and return one provenance-rich payload.
+
+    Pagination is explicit: callers must opt into this helper.  An empty page
+    is a deterministic completion signal.  If a request fails, a
+    :class:`MelodiPaginationError` is raised with the successful page metadata
+    attached; partial observations are never presented as a complete result.
+    """
+    if not isinstance(max_result, int) or max_result <= 0:
+        raise ValueError("max_result must be a positive integer.")
+    if not isinstance(start_page, int) or start_page < 1:
+        raise ValueError("start_page must be a positive integer.")
+    if max_pages is not None and (not isinstance(max_pages, int) or max_pages <= 0):
+        raise ValueError("max_pages must be a positive integer or None.")
+
+    pages: list[dict[str, Any]] = []
+    observations: list[Any] = []
+    expected_count: int | None = None
+    page = start_page
+    stop_reason = "empty_page"
+    while max_pages is None or len(pages) < max_pages:
+        try:
+            payload = fetch_melodi_dataset(
+                dataset_id,
+                filters,
+                max_result=max_result,
+                total_count=True,
+                page=page,
+                session=session,
+                base_url=base_url,
+                timeout=timeout,
+            )
+        except Exception as exc:
+            raise MelodiPaginationError(
+                f"Melodi page {page} failed for dataset {dataset_id!r}: {exc}",
+                page=page,
+                pages=pages,
+            ) from exc
+        page_observations = payload.get("observations")
+        if not isinstance(page_observations, list):
+            raise ValueError(f"Melodi page {page} has no list-valued 'observations' field.")
+        page_meta = payload.get("paging", {})
+        if not isinstance(page_meta, Mapping):
+            page_meta = {}
+        pages.append({"page": page, "paging": dict(page_meta), "observation_count": len(page_observations)})
+        observations.extend(page_observations)
+        candidate_count = page_meta.get("count", page_meta.get("totalCount"))
+        if isinstance(candidate_count, int) and candidate_count >= 0:
+            expected_count = candidate_count
+        if not page_observations:
+            break
+        if expected_count is not None and len(observations) >= expected_count:
+            stop_reason = "total_count"
+            break
+        page += 1
+    else:
+        stop_reason = "max_pages"
+
+    complete = stop_reason in {"empty_page", "total_count"}
+    result = dict(payload) if pages else {"observations": []}
+    result["observations"] = observations
+    result["paging"] = {
+        **(dict(result.get("paging", {})) if isinstance(result.get("paging"), Mapping) else {}),
+        "count": expected_count if expected_count is not None else len(observations),
+        "page": pages[-1]["page"] if pages else start_page,
+        "pages_fetched": len(pages),
+        "complete": complete,
+        "stop_reason": stop_reason,
+    }
+    result["pagination"] = {"pages": pages, "complete": complete, "stop_reason": stop_reason}
+    return result
 
 
 def fetch_melodi_range(

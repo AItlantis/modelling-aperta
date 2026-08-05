@@ -11,6 +11,7 @@ import pandas as pd
 
 from aperta.insee_helpers import (
     fetch_melodi_dataset,
+    fetch_melodi_dataset_paginated,
     melodi_geo_code_parts,
     melodi_geo_range_to_frame,
     melodi_observations_to_frame,
@@ -345,6 +346,39 @@ class MelodiRequestConstructionTestCase(unittest.TestCase):
                 session=session,
             )
         self.assertTrue(response.raise_for_status_called)
+
+    def test_paginated_fetch_combines_pages_and_preserves_completeness(self):
+        responses = [
+            FakeResponse({"paging": {"count": 3}, "observations": [{"id": 1}, {"id": 2}]}),
+            FakeResponse({"paging": {"count": 3}, "observations": [{"id": 3}]}),
+        ]
+
+        class Pages(FakeSession):
+            def get(self, url, params=None, timeout=None):
+                self.calls.append({"url": url, "params": params, "timeout": timeout})
+                return responses.pop(0)
+
+        session = Pages(responses[0])
+        out = fetch_melodi_dataset_paginated("DS_TEST", max_result=2, session=session)
+        self.assertEqual([item["id"] for item in out["observations"]], [1, 2, 3])
+        self.assertTrue(out["pagination"]["complete"])
+        self.assertEqual(out["pagination"]["stop_reason"], "total_count")
+        self.assertEqual([call["params"][-1] for call in session.calls], [("page", "1"), ("page", "2")])
+
+    def test_paginated_fetch_empty_page_is_complete(self):
+        session = FakeSession(FakeResponse({"paging": {"count": 0}, "observations": []}))
+        out = fetch_melodi_dataset_paginated("DS_TEST", session=session)
+        self.assertTrue(out["paging"]["complete"])
+        self.assertEqual(out["paging"]["stop_reason"], "empty_page")
+
+    def test_paginated_fetch_http_failure_reports_page_and_partial_metadata(self):
+        from aperta.insee_helpers import MelodiPaginationError
+
+        session = FakeSession(FakeResponse(error=RuntimeError("429 rate limit")))
+        with self.assertRaises(MelodiPaginationError) as caught:
+            fetch_melodi_dataset_paginated("DS_TEST", session=session)
+        self.assertEqual(caught.exception.page, 1)
+        self.assertEqual(caught.exception.pages, [])
 
 
 @unittest.skipUnless(

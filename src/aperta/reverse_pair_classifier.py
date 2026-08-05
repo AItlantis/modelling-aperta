@@ -479,6 +479,23 @@ def classify_pair(
     )
 
 
+def _preserved_values_equal(
+    links: "gpd.GeoDataFrame",
+    left: int,
+    right: int,
+    columns: tuple[str, ...],
+) -> bool:
+    for column in columns:
+        if column not in links.columns:
+            continue
+        left_value = links.iloc[left][column]
+        right_value = links.iloc[right][column]
+        left_text = "" if left_value is None else str(left_value).strip()
+        right_text = "" if right_value is None else str(right_value).strip()
+        if left_text.casefold() != right_text.casefold():
+            return False
+    return True
+
 # --- candidate generation (§7.1) ---------------------------------------------
 
 
@@ -627,6 +644,7 @@ def classify_and_collapse(
     *,
     id_col: str = "link_id",
     from_col: str = "from_node",
+    preserve_columns: tuple[str, ...] = (),
 ) -> tuple["gpd.GeoDataFrame", dict[str, Any], list[DecisionRecord]]:
     """Multi-class dedup: collapse exact+logical duplicates, keep everything else.
 

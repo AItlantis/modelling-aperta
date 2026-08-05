@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import unittest
 
+import geopandas as gpd
+
 from shapely.geometry import LineString, Point
 
-from aperta.junction_setback import setback_approach
+from aperta.junction_setback import setback_approach, setback_incident_endpoints
 
 
 class SetbackApproachTest(unittest.TestCase):
@@ -64,3 +66,25 @@ class SetbackApproachTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class SetbackFrameTest(unittest.TestCase):
+    def test_preserves_topology_and_attributes_without_mutating_input(self) -> None:
+        links = gpd.GeoDataFrame({"from_node": ["a"], "to_node": ["b"], "road_type": ["Primary"], "geometry": [LineString([(0, 0), (100, 0)])]}, crs="EPSG:32630")
+        nodes = gpd.GeoDataFrame({"node_id": ["a", "b"], "geometry": [Point(0, 0), Point(100, 0)]}, crs="EPSG:32630")
+        updated, summary = setback_incident_endpoints(links, nodes, 10.0)
+        self.assertEqual((updated.loc[0, "from_node"], updated.loc[0, "to_node"]), ("a", "b"))
+        self.assertEqual(updated.loc[0, "road_type"], "Primary")
+        self.assertAlmostEqual(updated.geometry.iloc[0].length, 80.0)
+        self.assertEqual(summary.applied, 1)
+        self.assertAlmostEqual(links.geometry.iloc[0].length, 100.0)
+
+    def test_skips_grade_separated_missing_node_and_short(self) -> None:
+        links = gpd.GeoDataFrame({"from_node": ["a", "missing", "a"], "to_node": ["b", "b", "b"], "bridge": [1, 0, 0], "level": [1, 0, 0], "geometry": [LineString([(0, 0), (100, 0)]), LineString([(0, 0), (100, 0)]), LineString([(0, 0), (8, 0)])]}, crs="EPSG:32630")
+        nodes = gpd.GeoDataFrame({"node_id": ["a", "b"], "geometry": [Point(0, 0), Point(100, 0)]}, crs="EPSG:32630")
+        updated, summary = setback_incident_endpoints(links, nodes, 10.0)
+        self.assertEqual(updated.geometry.iloc[0], links.geometry.iloc[0])
+        self.assertEqual(updated.geometry.iloc[1], links.geometry.iloc[1])
+        self.assertEqual(updated.geometry.iloc[2], links.geometry.iloc[2])
+        self.assertEqual(summary.skipped_grade_separated, 1)
+        self.assertEqual(summary.skipped_missing_node, 1)
+        self.assertGreaterEqual(summary.skipped_short, 1)

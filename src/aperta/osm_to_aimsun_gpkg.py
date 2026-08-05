@@ -1,7 +1,7 @@
 """Build Aimsun-import-ready GeoPackage link/node layers from OSM(nx) graphs.
 
 Aimsun-free, pure Python (`osmnx` stays an optional, lazily-imported
-dependency — see ``pyproject.toml``'s ``osm`` extra). This module is the
+dependency ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see ``pyproject.toml``'s ``osm`` extra). This module is the
 single home for the ``~80``-line row-build block that was duplicated, with
 small hand-copied drift, across four OSM-to-Aimsun GeoPackage driver scripts
 (``riyadh_city_tiled_prepare.py``, ``riyadh_small_prepare.py``,
@@ -9,7 +9,7 @@ small hand-copied drift, across four OSM-to-Aimsun GeoPackage driver scripts
 delete-if-exists + ``to_file()`` x2 GeoPackage-writing pattern duplicated in
 all five.
 
-The link/node column schema below is not arbitrary — it is exactly what
+The link/node column schema below is not arbitrary ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â it is exactly what
 ``aimsun_import_save_riyadh_city.py``'s ``NetworkImporterConfiguration``
 expects via ``setSectionEIDGisColumn("link_id")`` /
 ``setSectionNameGisColumn("name")`` / ``setFNodeGisColumn("from_node")`` /
@@ -24,27 +24,27 @@ the same contract from the Python side.
 Two distinct GeoDataFrame builders live here, and they are **not**
 interchangeable:
 
-- :func:`derive_aimsun_links_nodes_from_osm_graph` — the **derive** path.
+- :func:`derive_aimsun_links_nodes_from_osm_graph` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the **derive** path.
   Takes a *raw* OSMnx-shaped graph (edges carry raw OSM tags: ``highway``,
   ``lanes``, ``maxspeed``, ``oneway``, ``bridge``, ``tunnel``, ``layer``,
   ``name``/``ref``) and computes every Aimsun column from scratch: the
   road-type NAME via ``aimsun_road_types.map_osm_highway_to_aimsun`` (I3),
   lane/speed/direction parsing via ``osm_link_attrs`` (I1-era Wave-1 fixes),
   and the bridge/tunnel/level (I6) + node ``highway`` (I5) passthrough
-  columns straight off the graph's OSM tags (not invented — the exact
+  columns straight off the graph's OSM tags (not invented ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the exact
   ``_yesish`` / level-from-layer logic ``riyadh_small_build_full.py``
   established).
-- :func:`graph_to_gpkg_frames` — the **passthrough** path. Takes an
+- :func:`graph_to_gpkg_frames` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the **passthrough** path. Takes an
   *already-typed* graph (e.g. the output of :func:`gpkg_links_nodes_to_graph`,
   post node-consolidation) whose edges/nodes already carry resolved
-  ``road_type`` / ``bridge`` / ``tunnel`` / ``level`` / ``highway`` values —
+  ``road_type`` / ``bridge`` / ``tunnel`` / ``level`` / ``highway`` values ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â
   it reads those columns as-is and does **not** call
   ``map_osm_highway_to_aimsun`` or any OSM-tag parsing. Promotes the rebuild
   loop in ``riyadh_city_consolidate.py`` (post-``consolidate_intersections``
   gpkg rewrite).
 
 :func:`gpkg_links_nodes_to_graph` is the inverse of :func:`graph_to_gpkg_frames`
-— promotes ``riyadh_city_consolidate.py``'s ``build_graph()``, letting a
+ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â promotes ``riyadh_city_consolidate.py``'s ``build_graph()``, letting a
 saved links/nodes GeoPackage round-trip back into an
 ``aperta.network_processing.consolidate_intersections``-ready graph.
 """
@@ -71,7 +71,7 @@ from aperta.osm_link_attrs import (
     parse_speed_kmh,
 )
 
-# Aimsun link/node column names — see module docstring for the
+# Aimsun link/node column names ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see module docstring for the
 # `aimsun_import_save_riyadh_city.py` `setXxxGisColumn(...)` evidence.
 LINK_ID_COLUMNS: tuple[str, ...] = (
     "link_id",
@@ -85,6 +85,31 @@ LINK_ID_COLUMNS: tuple[str, ...] = (
     "direction",
 )
 NODE_ID_COLUMNS: tuple[str, ...] = ("node_id", "name")
+
+# Optional source attributes copied to Aimsun GIS attributes. They do not
+# participate in the NetworkImporterConfiguration, but are required to review
+# lane ordering and junction semantics after import.
+GEOMETRY_REVIEW_LINK_COLUMNS: tuple[str, ...] = (
+    "junction",
+    "is_roundabout",
+    "oneway",
+    "ref",
+    "lanes_forward",
+    "lanes_backward",
+    "turn_lanes",
+    "change_lanes",
+    "access",
+    "surface",
+)
+GEOMETRY_REVIEW_NODE_COLUMNS: tuple[str, ...] = ("is_roundabout",)
+
+# OSM way attributes used to identify public-transport lanes and priority.
+PT_WAY_COLUMNS: tuple[str, ...] = (
+    "bus", "psv", "busway", "busway:left", "busway:right", "busway:both",
+    "bus:lanes", "bus:lanes:forward", "bus:lanes:backward",
+    "psv:lanes", "psv:lanes:forward", "psv:lanes:backward",
+    "oneway:bus", "oneway:psv", "access:lanes", "access:lanes:forward", "access:lanes:backward",
+)
 
 _HIGHWAY_NAME_PRIORITY: dict[str, int] = {
     "motorway": 90,
@@ -209,6 +234,26 @@ def _clean_name_text(value: Any) -> str:
     return "" if text.lower() in {"", "nan", "none"} else text
 
 
+def _tag_text(value: Any) -> str:
+    """Resolve an optional OSM tag to a stable scalar GIS attribute."""
+
+    resolved = first_osm_value(value, "")
+    text = "" if resolved is None else str(resolved).strip()
+    return "" if text.lower() in {"", "nan", "none"} else text
+
+
+def _optional_lane_count(value: Any) -> int | None:
+    """Parse a directional lane tag without inventing a fallback value."""
+
+    text = _tag_text(value)
+    if not text:
+        return None
+    try:
+        return max(1, int(float(text.replace(";", "|").replace(",", "|").split("|")[0])))
+    except ValueError:
+        return None
+
+
 def derive_aimsun_links_nodes_from_osm_graph(
     graph: nx.MultiDiGraph,
     *,
@@ -223,7 +268,7 @@ def derive_aimsun_links_nodes_from_osm_graph(
     The **derive** path (see module docstring): `graph` is a raw OSMnx-shaped
     `MultiDiGraph` whose edges carry raw OSM tags. This function projects it,
     optionally trims it to its largest weakly-connected component, and builds
-    every Aimsun column from those raw tags — promoting the row-build loop in
+    every Aimsun column from those raw tags ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â promoting the row-build loop in
     `riyadh_small_build_full.py` (the most complete "all fixes except I1"
     variant): I3 road-type mapping, Wave-1 lane/speed/direction parsing, and
     I5 (node `highway`) / I6 (link `bridge`/`tunnel`/`level`) passthrough
@@ -238,7 +283,7 @@ def derive_aimsun_links_nodes_from_osm_graph(
             `ref`, `bridge`, `tunnel`, `layer` (all optional, all handled
             list-or-scalar via `osm_link_attrs`).
         target_crs: CRS to project `graph` into before building the output
-            GeoDataFrames (e.g. a UTM/local metric CRS — Aimsun import wants
+            GeoDataFrames (e.g. a UTM/local metric CRS ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Aimsun import wants
             metric units).
         road_type_map: `{osm_highway: aimsun_road_type_name}` map for I3.
             Defaults to `aimsun_road_types.load_road_type_map()`.
@@ -249,7 +294,7 @@ def derive_aimsun_links_nodes_from_osm_graph(
         keep_largest_component: if True (default), trims the projected graph
             to its largest weakly-connected component
             (`network_processing.largest_weakly_connected_subgraph`) before
-            building the output — an Aimsun import of a disconnected network
+            building the output ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â an Aimsun import of a disconnected network
             is rarely useful and the largest component is what every source
             driver script kept.
 
@@ -282,15 +327,19 @@ def derive_aimsun_links_nodes_from_osm_graph(
     )
 
     node_highway = []
+    node_roundabout = []
     for node_id in nodes_gdf.index:
         raw_highway = projected.nodes[node_id].get("highway")
-        node_highway.append("" if raw_highway is None else str(first_osm_value(raw_highway, "")))
+        highway = _tag_text(raw_highway)
+        node_highway.append(highway)
+        node_roundabout.append(int(highway.lower() == "mini_roundabout"))
 
     nodes_out = gpd.GeoDataFrame(
         {
             "node_id": nodes_gdf.index.astype(str),
             "name": nodes_gdf.index.astype(str),
             "highway": node_highway,
+            "is_roundabout": node_roundabout,
         },
         geometry=[Point(xy) for xy in zip(nodes_gdf["x"], nodes_gdf["y"])],
         crs=nodes_gdf.crs,
@@ -323,6 +372,17 @@ def derive_aimsun_links_nodes_from_osm_graph(
                 "speed_kmh": speed_kmh,
                 "capacity": int(max(600, lanes * 900)),
                 "direction": normalize_direction(edge.get("oneway")),
+                "oneway": _tag_text(edge.get("oneway")),
+                "junction": _tag_text(edge.get("junction")),
+                "is_roundabout": int(_tag_text(edge.get("junction")).lower() == "roundabout"),
+                "ref": _tag_text(edge.get("ref")),
+                "lanes_forward": _optional_lane_count(edge.get("lanes:forward")),
+                "lanes_backward": _optional_lane_count(edge.get("lanes:backward")),
+                "turn_lanes": _tag_text(edge.get("turn:lanes")),
+                "change_lanes": _tag_text(edge.get("change:lanes")),
+                "access": _tag_text(edge.get("access")),
+                "surface": _tag_text(edge.get("surface")),
+                **{column: _tag_text(edge.get(column)) for column in PT_WAY_COLUMNS},
                 # I6: bridge/tunnel/level, read straight off the raw OSM tags.
                 "bridge": 1 if _yesish(edge.get("bridge")) else 0,
                 "tunnel": 1 if _yesish(edge.get("tunnel")) else 0,
@@ -341,7 +401,7 @@ def graph_to_gpkg_frames(graph: nx.MultiDiGraph) -> tuple[gpd.GeoDataFrame, gpd.
     already carry resolved Aimsun-ready values (typically the output of
     :func:`gpkg_links_nodes_to_graph`, after
     `aperta.network_processing.consolidate_intersections`). This function
-    reads those columns as-is — it does **not** call
+    reads those columns as-is ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â it does **not** call
     `aimsun_road_types.map_osm_highway_to_aimsun` or any OSM-tag parsing, so
     it is safe (and cheap) to call repeatedly across a rebuild pipeline
     without silently re-deriving (and potentially drifting) `road_type` /
@@ -364,7 +424,7 @@ def graph_to_gpkg_frames(graph: nx.MultiDiGraph) -> tuple[gpd.GeoDataFrame, gpd.
 
     Returns:
         `(nodes_gdf, links_gdf)` in `graph.graph.get("crs")` (may be `None` if
-        the input graph never set a CRS — the caller's responsibility).
+        the input graph never set a CRS ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the caller's responsibility).
     """
     crs = graph.graph.get("crs")
 
@@ -375,6 +435,10 @@ def graph_to_gpkg_frames(graph: nx.MultiDiGraph) -> tuple[gpd.GeoDataFrame, gpd.
                 "node_id": str(node_id),
                 "name": str(node_id),
                 "highway": str(first_osm_value(data.get("highway")) or ""),
+                "is_roundabout": int(
+                    bool(first_osm_value(data.get("is_roundabout"), False))
+                    or _tag_text(data.get("highway")).lower() == "mini_roundabout"
+                ),
                 "geometry": Point(float(data["x"]), float(data["y"])),
             }
         )
@@ -403,6 +467,20 @@ def graph_to_gpkg_frames(graph: nx.MultiDiGraph) -> tuple[gpd.GeoDataFrame, gpd.
                 "speed_kmh": float(first_osm_value(data.get("maxspeed")) or 50),
                 "capacity": int(first_osm_value(data.get("capacity")) or 600),
                 "direction": str(first_osm_value(data.get("direction")) or "2"),
+                "oneway": _tag_text(data.get("source_oneway", data.get("oneway"))),
+                "junction": _tag_text(data.get("junction")),
+                "is_roundabout": int(
+                    bool(first_osm_value(data.get("is_roundabout"), False))
+                    or _tag_text(data.get("junction")).lower() == "roundabout"
+                ),
+                "ref": _tag_text(data.get("ref")),
+                "lanes_forward": _optional_lane_count(data.get("lanes_forward")),
+                "lanes_backward": _optional_lane_count(data.get("lanes_backward")),
+                "turn_lanes": _tag_text(data.get("turn_lanes")),
+                "change_lanes": _tag_text(data.get("change_lanes")),
+                "access": _tag_text(data.get("access")),
+                "surface": _tag_text(data.get("surface")),
+                **{column: _tag_text(data.get(column)) for column in PT_WAY_COLUMNS},
                 "bridge": int(first_osm_value(data.get("bridge")) or 0),
                 "tunnel": int(first_osm_value(data.get("tunnel")) or 0),
                 "level": int(first_osm_value(data.get("level")) or 0),
@@ -421,7 +499,7 @@ def gpkg_links_nodes_to_graph(
 ) -> nx.MultiDiGraph:
     """Build an aperta-ready `MultiDiGraph` from Aimsun links/nodes GeoDataFrames.
 
-    The inverse of :func:`graph_to_gpkg_frames` — promotes `build_graph()`
+    The inverse of :func:`graph_to_gpkg_frames` ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â promotes `build_graph()`
     from `riyadh_city_consolidate.py`, which reconstructs a
     `consolidate_intersections`-ready graph from a previously-written,
     already-tagged (I3/I5/I6) links/nodes GeoPackage.
@@ -435,7 +513,7 @@ def gpkg_links_nodes_to_graph(
         nodes_gdf: nodes GeoDataFrame with at least `node_id`, `geometry`.
             `highway` is read if present.
         crs: CRS to record on the returned graph's `graph["crs"]` (does not
-            reproject the input geometries — caller's responsibility to pass
+            reproject the input geometries ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â caller's responsibility to pass
             GeoDataFrames already in this CRS).
 
     Returns:
@@ -454,6 +532,7 @@ def gpkg_links_nodes_to_graph(
             x=float(point.x),
             y=float(point.y),
             highway=(node.get("highway") or None),
+            is_roundabout=int(first_osm_value(node.get("is_roundabout"), 0) or 0),
         )
 
     for _, link in links_gdf.iterrows():
@@ -467,12 +546,23 @@ def gpkg_links_nodes_to_graph(
             lanes=link.get("lanes"),
             maxspeed=link.get("speed_kmh"),
             oneway=(direction is not None and str(direction) != "2"),
+            source_oneway=link.get("oneway"),
             direction=direction,
             road_type=link.get("road_type"),
             capacity=link.get("capacity"),
             bridge=link.get("bridge"),
             tunnel=link.get("tunnel"),
             level=link.get("level"),
+            junction=link.get("junction"),
+            is_roundabout=int(first_osm_value(link.get("is_roundabout"), 0) or 0),
+            ref=link.get("ref"),
+            lanes_forward=link.get("lanes_forward"),
+            lanes_backward=link.get("lanes_backward"),
+            turn_lanes=link.get("turn_lanes"),
+            change_lanes=link.get("change_lanes"),
+            access=link.get("access"),
+            surface=link.get("surface"),
+            **{column: link.get(column) for column in PT_WAY_COLUMNS},
             geometry=link.geometry,
             length=float(link.geometry.length),
         )

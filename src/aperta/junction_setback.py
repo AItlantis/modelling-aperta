@@ -17,6 +17,9 @@ Pure / shapely-only.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
+
+import geopandas as gpd
 
 from shapely.geometry import LineString, Point
 
@@ -30,6 +33,74 @@ class SetbackResult:
     is_short_stub: bool
     reversed_guard_tripped: bool
 
+@dataclass
+class EndpointSetbackSummary:
+    """Audit counts for an opt-in GeoDataFrame endpoint setback."""
+    applied: int = 0
+    skipped_invalid: int = 0
+    skipped_missing_node: int = 0
+    skipped_grade_separated: int = 0
+    skipped_short: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        return {"applied": self.applied, "skipped_invalid": self.skipped_invalid, "skipped_missing_node": self.skipped_missing_node, "skipped_grade_separated": self.skipped_grade_separated, "skipped_short": self.skipped_short}
+
+
+def setback_incident_endpoints(links: gpd.GeoDataFrame, nodes: gpd.GeoDataFrame, setback_m: float, *, min_usable_m: float = 5.0) -> tuple[gpd.GeoDataFrame, EndpointSetbackSummary]:
+    """Return a copy with eligible link endpoints set back from node anchors."""
+    result = links.copy()
+    summary = EndpointSetbackSummary()
+    if setback_m <= 0 or min_usable_m <= 0:
+        summary.skipped_invalid = len(result)
+        return result, summary
+    geometry_column = result.geometry.name
+    if not {"from_node", "to_node", geometry_column}.issubset(result.columns) or "node_id" not in nodes.columns:
+        summary.skipped_invalid = len(result)
+        return result, summary
+    node_points = {str(row.node_id): row.geometry for row in nodes.itertuples() if isinstance(row.geometry, Point) and row.geometry.is_valid}
+    for index, row in result.iterrows():
+        geom = row[geometry_column]
+        if not isinstance(geom, LineString) or geom.is_empty or not geom.is_valid:
+            summary.skipped_invalid += 1
+            continue
+        if _is_grade_separated(row):
+            summary.skipped_grade_separated += 1
+            continue
+        from_point = node_points.get(str(row["from_node"]))
+        to_point = node_points.get(str(row["to_node"]))
+        if from_point is None or to_point is None:
+            summary.skipped_missing_node += 1
+            continue
+        current = geom
+        changed = False
+        for anchor, end in ((from_point, "start"), (to_point, "end")):
+            endpoint = Point(current.coords[0 if end == "start" else -1])
+            if anchor.distance(endpoint) > max(setback_m, 1.0):
+                continue
+            trimmed = setback_approach(current, anchor, setback_m, min_usable_m=min_usable_m, junction_end=end)
+            if trimmed.is_short_stub:
+                summary.skipped_short += 1
+                continue
+            current = trimmed.geometry
+            changed = changed or trimmed.setback_applied_m > 0
+        if changed:
+            result.at[index, geometry_column] = current
+            summary.applied += 1
+    return result, summary
+
+
+def _is_grade_separated(row: Any) -> bool:
+    for column in ("bridge", "tunnel"):
+        if _truthy(row.get(column)):
+            return True
+    try:
+        return float(row.get("level", 0) or 0) != 0.0
+    except (TypeError, ValueError):
+        return True
+
+
+def _truthy(value: Any) -> bool:
+    return value is not None and str(value).strip().lower() in {"1", "true", "yes", "y", "t"}
 
 def setback_approach(
     approach: LineString,

@@ -1,4 +1,4 @@
-"""Large-area drive-network extraction from an OSM PBF file via ``osmium``.
+﻿"""Large-area drive-network extraction from an OSM PBF file via ``osmium``.
 
 Promotes the ad-hoc Riyadh-specific driver scripts ``riyadh_city_pbf_prepare.py``
 (way collection, drivable-way filtering, way-to-link splitting, connected-
@@ -10,7 +10,7 @@ now a parameter.
 ``osmium`` and ``pyogrio`` power-tool PBF I/O for city-to-country-scale
 extracts that ``osmnx``'s Overpass-based fetchers cannot handle; both are
 optional dependencies, imported lazily so this module (and its pure-logic
-functions) can be imported — and unit-tested — without either installed.
+functions) can be imported â€” and unit-tested â€” without either installed.
 
 Pipeline, end to end::
 
@@ -78,21 +78,34 @@ EXCLUDED_ACCESS_VALUES: frozenset[str] = frozenset({"no", "private", "agricultur
 # OSM `service` tag values that exclude a way from the drivable network even
 # when its `highway` class would otherwise qualify (parking lots, driveways).
 _EXCLUDED_SERVICE_VALUES = frozenset({"parking_aisle", "driveway", "drive-through"})
+_PRIVATE_LOCAL_HIGHWAYS = frozenset({"residential", "unclassified"})
 
 # One-way-regardless-of-`oneway`-tag highway classes, matching
 # `riyadh_city_pbf_prepare.py`'s `normalize_direction`.
 _ONEWAY_HIGHWAYS = frozenset({"motorway", "motorway_link"})
+
+_PT_WAY_TAGS = ("bus", "psv", "busway", "busway:left", "busway:right", "busway:both", "bus:lanes", "bus:lanes:forward", "bus:lanes:backward", "psv:lanes", "psv:lanes:forward", "psv:lanes:backward", "oneway:bus", "oneway:psv", "access:lanes", "access:lanes:forward", "access:lanes:backward")
 
 
 def _tag_value(tags: Any, key: str, default: str | None = None) -> str | None:
     """Return a stringified OSM tag value, or `default` if absent.
 
     Works identically for an `osmium` `TagList` (way/node `.tags`) and a
-    plain `{key: value}` dict — both support `.get`.
+    plain `{key: value}` dict â€” both support `.get`.
     """
 
     value = tags.get(key)
     return default if value is None else str(value)
+
+
+def _optional_lane_count(value: Any) -> int | None:
+    """Parse a directional lane tag without applying a default."""
+    if value is None or not str(value).strip():
+        return None
+    try:
+        return max(1, int(float(str(value).replace(";", "|").replace(",", "|").split("|")[0])))
+    except ValueError:
+        return None
 
 
 def _require_osmium():
@@ -122,7 +135,7 @@ def _require_pyogrio():
 
 
 # ---------------------------------------------------------------------------
-# Pure logic — no PBF / no network access
+# Pure logic â€” no PBF / no network access
 # ---------------------------------------------------------------------------
 
 
@@ -131,6 +144,8 @@ def is_drivable_way(
     *,
     drive_highways: frozenset[str] = DRIVE_HIGHWAYS,
     excluded_access: frozenset[str] = EXCLUDED_ACCESS_VALUES,
+    include_private_service_roads: bool = False,
+    include_private_residential_unclassified_roads: bool = False,
 ) -> bool:
     """Return whether an OSM way's tags describe a drivable road.
 
@@ -147,7 +162,7 @@ def is_drivable_way(
       `drive-through`.
 
     Args:
-        tags: An OSM way's tags — an `osmium` `TagList` or a plain
+        tags: An OSM way's tags â€” an `osmium` `TagList` or a plain
             `{key: value}` dict.
         drive_highways: Allowed `highway` values. Defaults to
             `DRIVE_HIGHWAYS`.
@@ -163,8 +178,13 @@ def is_drivable_way(
         return False
     if _tag_value(tags, "area") == "yes":
         return False
+    private_access_allowed = (
+        (highway == "service" and include_private_service_roads)
+        or (highway in _PRIVATE_LOCAL_HIGHWAYS and include_private_residential_unclassified_roads)
+    )
     for key in ("access", "motor_vehicle", "motorcar", "vehicle"):
-        if _tag_value(tags, key) in excluded_access:
+        access_value = _tag_value(tags, key)
+        if access_value in excluded_access and (access_value != "private" or not private_access_allowed):
             return False
     if _tag_value(tags, "service") in _EXCLUDED_SERVICE_VALUES:
         return False
@@ -209,7 +229,7 @@ def split_ways_to_links(
             same order), and `tags` (plain `{key: value}` dict).
         node_counts: `{node_id: reference_count}` across every collected way
             (as returned by `collect_drive_ways`).
-        polygon: Shapely polygon (EPSG:4326) — segments with no vertex
+        polygon: Shapely polygon (EPSG:4326) â€” segments with no vertex
             covered by `polygon` are dropped.
 
     Returns:
@@ -279,6 +299,20 @@ def split_ways_to_links(
                     "speed_kmh": speed,
                     "capacity": int(max(600, lanes * 900)),
                     "direction": link_direction,
+                    # Preserve source semantics for post-import lane/junction
+                    # review; these are copied through the typed graph path.
+                    "junction": _tag_value(tags, "junction", "") or "",
+                    "oneway": _tag_value(tags, "oneway", "") or "",
+                    "is_roundabout": int(
+                        (_tag_value(tags, "junction", "") or "").lower() == "roundabout"
+                    ),
+                    "ref": _tag_value(tags, "ref", "") or "",
+                    "lanes_forward": _optional_lane_count(_tag_value(tags, "lanes:forward")),
+                    "lanes_backward": _optional_lane_count(_tag_value(tags, "lanes:backward")),
+                    "turn_lanes": _tag_value(tags, "turn:lanes", "") or "",
+                    "change_lanes": _tag_value(tags, "change:lanes", "") or "",
+                    "access": _tag_value(tags, "access", "") or "",
+                    "surface": _tag_value(tags, "surface", "") or "",
                     "geometry": line,
                 }
             )
@@ -324,7 +358,7 @@ def largest_component_records(
 
 
 # ---------------------------------------------------------------------------
-# End-to-end extraction — requires osmium
+# End-to-end extraction â€” requires osmium
 # ---------------------------------------------------------------------------
 
 
@@ -334,6 +368,8 @@ def collect_drive_ways(
     *,
     drive_highways: frozenset[str] = DRIVE_HIGHWAYS,
     excluded_access: frozenset[str] = EXCLUDED_ACCESS_VALUES,
+    include_private_service_roads: bool = False,
+    include_private_residential_unclassified_roads: bool = False,
 ) -> tuple[list[dict[str, Any]], Counter]:
     """Collect drivable OSM ways touching `polygon` from a PBF file.
 
@@ -374,7 +410,11 @@ def collect_drive_ways(
 
         def way(self, way):
             if not is_drivable_way(
-                way.tags, drive_highways=drive_highways, excluded_access=excluded_access
+                way.tags,
+                drive_highways=drive_highways,
+                excluded_access=excluded_access,
+                include_private_service_roads=include_private_service_roads,
+                include_private_residential_unclassified_roads=include_private_residential_unclassified_roads,
             ):
                 return
             coords = []
@@ -386,7 +426,7 @@ def collect_drive_ways(
                     lat = float(node.lat)
                 except (ValueError, RuntimeError):
                     # Unresolved node location (e.g. missing from the PBF's
-                    # node cache) — the whole way is unusable.
+                    # node cache) â€” the whole way is unusable.
                     return
                 if lon < minx or lon > maxx or lat < miny or lat > maxy:
                     point_inside = False
@@ -414,7 +454,7 @@ def collect_drive_ways(
 
 
 # ---------------------------------------------------------------------------
-# Tag join — requires pyogrio
+# Tag join â€” requires pyogrio
 # ---------------------------------------------------------------------------
 
 
@@ -482,7 +522,7 @@ def join_way_tags_from_pbf(
         pbf_path: Path to the source `.osm.pbf` file (same file used by
             `collect_drive_ways`).
         bbox: `(west, south, east, north)` bounds (EPSG:4326) to clip the
-            PBF `lines`/`points` layer reads to — should cover `links_gdf`/
+            PBF `lines`/`points` layer reads to â€” should cover `links_gdf`/
             `nodes_gdf`'s extent.
         links_gdf: Link table with a `link_id_col` column following the
             `{osmid}_{seg}_{k}` scheme (`split_ways_to_links`'s output).
@@ -490,7 +530,7 @@ def join_way_tags_from_pbf(
             ids.
         link_id_col: Name of `links_gdf`'s link-id column.
         from_node_col: Name of `links_gdf`'s from-node column, used only to
-            detect (and reject) an osmnx-scheme `link_id_col` — see
+            detect (and reject) an osmnx-scheme `link_id_col` â€” see
             `_guard_link_id_scheme`.
         node_id_col: Name of `nodes_gdf`'s node-id column.
 
@@ -509,15 +549,18 @@ def join_way_tags_from_pbf(
     pyogrio = _require_pyogrio()
 
     lines = pyogrio.read_dataframe(
-        str(pbf_path), layer="lines", bbox=bbox, columns=["osm_id", "highway", "other_tags"]
+        str(pbf_path), layer="lines", bbox=bbox, columns=["osm_id", "highway", "other_tags", *_PT_WAY_TAGS]
     )
     way_tags: dict[str, dict[str, str | None]] = {}
-    for osm_id, _highway, other in zip(lines["osm_id"], lines["highway"], lines["other_tags"]):
+    for row in lines.to_dict("records"):
+        osm_id = row["osm_id"]
+        other = row.get("other_tags")
         parsed = parse_pbf_other_tags(other)
         way_tags[str(osm_id)] = {
             "bridge": parsed.get("bridge"),
             "tunnel": parsed.get("tunnel"),
             "layer": parsed.get("layer"),
+            **{tag: row.get(tag) or parsed.get(tag, "") for tag in _PT_WAY_TAGS},
         }
 
     points = pyogrio.read_dataframe(
@@ -543,7 +586,11 @@ def join_way_tags_from_pbf(
     links_gdf["bridge"] = bridge
     links_gdf["tunnel"] = tunnel
     links_gdf["level"] = level
+    for tag in _PT_WAY_TAGS:
+        links_gdf[tag] = [way_tags.get(osmid, {}).get(tag, "") for osmid in osmids]
 
     nodes_gdf["highway"] = nodes_gdf[node_id_col].astype(str).map(lambda n: node_highway.get(n, ""))
 
     return links_gdf, nodes_gdf
+
+

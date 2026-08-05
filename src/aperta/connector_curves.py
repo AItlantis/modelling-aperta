@@ -21,6 +21,16 @@ from shapely.geometry import LineString
 from aperta.network_entities import LaneConnector
 
 
+def validate_bidirectional_pair(pair: dict) -> None:
+    """Require both directional records for one connector target."""
+    if not isinstance(pair, dict) or not pair.get("target_id"):
+        raise ValueError("connector pair requires a target_id")
+    for direction in ("eTo", "eFrom"):
+        record = pair.get(direction)
+        if not isinstance(record, dict) or record.get("direction") != direction:
+            raise ValueError(f"connector pair {pair.get('target_id')} lacks {direction}")
+
+
 @dataclass
 class CurveGates:
     """Acceptance gates for a connector curve (spec §17.4)."""
@@ -71,6 +81,8 @@ def _max_curvature(pts: list[tuple[float, float]]) -> float:
 
 @dataclass
 class ConnectorResult:
+    """Generated connector geometry and the results of its QA gates."""
+
     connector: LaneConnector
     curve: LineString
     passed_gates: bool

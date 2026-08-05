@@ -19,6 +19,7 @@ import geopandas as gpd
 from shapely.geometry import LineString, Point
 
 from aperta.aimsun_export import export_aimsun_gpkg
+from aperta.junction_clustering import ClusterConfig
 from aperta.network_package_builder import build_package
 from aperta.reverse_pair_classifier import ClassifierConfig, classify_candidates
 
@@ -57,6 +58,27 @@ class BuildPackageTest(unittest.TestCase):
         self.assertEqual(len(pkg.junctions), 2)
         # every segment has a source ref (lineage, invariant 3.3)
         self.assertTrue(all(s.source_refs for s in pkg.segments))
+
+    def test_close_source_nodes_share_clustered_junction(self):
+        nodes = gpd.GeoDataFrame(
+            [
+                {"node_id": "A", "geometry": Point(0, 0)},
+                {"node_id": "B", "geometry": Point(5, 0)},
+            ],
+            geometry="geometry", crs=_CRS,
+        )
+        links = gpd.GeoDataFrame(
+            [{"link_id": "A_B_0", "from_node": "A", "to_node": "B",
+              "road_type": "primary", "lanes": 1, "direction": "1",
+              "geometry": LineString([(0, 0), (5, 0)])}],
+            geometry="geometry", crs=_CRS,
+        )
+        pkg = build_package(
+            links, nodes, profile_id="p",
+            junction_config=ClusterConfig(proximity_m=10),
+        )
+        self.assertEqual(len(pkg.junctions), 1)
+        self.assertEqual(pkg.segments[0].from_junction_id, pkg.segments[0].to_junction_id)
 
     def test_classifications_populate_groups_and_ledger(self):
         links, nodes = _view()
