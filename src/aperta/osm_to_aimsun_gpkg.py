@@ -64,6 +64,7 @@ from aperta.network_processing import largest_weakly_connected_subgraph
 from aperta.osm_link_attrs import (
     DEFAULT_LANES_BY_HIGHWAY,
     DEFAULT_SPEED_KMH_BY_HIGHWAY,
+    HGV_LANE_COLUMNS,
     HGV_LINK_COLUMNS,
     PT_WAY_COLUMNS,
     PT_WAY_RAW_COLUMNS,
@@ -304,6 +305,7 @@ def _link_tag_columns(get: Any) -> dict[str, Any]:
         "bus_lanes_count": bus_lanes_count(pt_tags),
         "hgv": hgv,
         "hgv_restricted": restricted_value,
+        **{column: _tag_text(get(column)) for column in HGV_LANE_COLUMNS},
     }
 
 

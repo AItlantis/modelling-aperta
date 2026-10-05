@@ -37,6 +37,7 @@ from shapely.geometry import LineString, Point
 from shapely.prepared import prep
 
 from aperta.osm_link_attrs import (
+    HGV_LANE_COLUMNS,
     DEFAULT_LANES_BY_HIGHWAY,
     DEFAULT_SPEED_KMH_BY_HIGHWAY,
     normalize_direction,
@@ -315,6 +316,7 @@ def split_ways_to_links(
                     "osm_way_id": str(way["way_id"]),
                     "hgv": hgv,
                     "hgv_restricted": hgv_restricted,
+                    **{key: raw_tag_text(_tag_value(tags, key)) for key in HGV_LANE_COLUMNS},
                     "capacity": int(max(600, lanes * 900)),
                     "direction": link_direction,
                     # Preserve source semantics for post-import lane/junction

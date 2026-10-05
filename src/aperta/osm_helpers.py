@@ -184,7 +184,7 @@ def _require_osmnx():
 #: Way tags osmnx must retain for the GPKG schema (PT lanes, HGV, directional lanes).
 _EXTRA_WAY_TAGS: tuple[str, ...] = (
     "lanes:forward", "lanes:backward", "turn:lanes", "change:lanes", "surface", "layer",
-    "hgv", "access:hgv",
+    "hgv", "access:hgv", "hgv:lanes", "hgv:lanes:forward", "hgv:lanes:backward",
     "bus", "psv", "busway", "busway:left", "busway:right", "busway:both",
     "bus:lanes", "bus:lanes:forward", "bus:lanes:backward",
     "psv:lanes", "psv:lanes:forward", "psv:lanes:backward",

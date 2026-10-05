@@ -337,7 +337,8 @@ PT_WAY_RAW_COLUMNS: tuple[str, ...] = (
 PT_WAY_COLUMNS: tuple[str, ...] = (*PT_WAY_RAW_COLUMNS, BUS_LANES_COUNT_COLUMN)
 
 #: HGV link columns (raw tag + derived restriction flag).
-HGV_LINK_COLUMNS: tuple[str, ...] = ("hgv", "hgv_restricted")
+HGV_LANE_COLUMNS: tuple[str, ...] = ("hgv:lanes", "hgv:lanes:forward", "hgv:lanes:backward")
+HGV_LINK_COLUMNS: tuple[str, ...] = ("hgv", "hgv_restricted", *HGV_LANE_COLUMNS)
 
 #: OSM way tags read to derive the HGV columns (``access:hgv`` is not stored).
 HGV_RAW_TAGS: tuple[str, ...] = ("hgv", "access:hgv")
