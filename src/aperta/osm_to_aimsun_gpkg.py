@@ -74,6 +74,7 @@ from aperta.osm_link_attrs import (
     is_hgv_restricted,
     join_signal_directions,
     node_is_signalised,
+    node_is_signalised_crossing,
     normalize_direction,
     normalize_highway,
     parse_lanes,
@@ -123,6 +124,7 @@ GEOMETRY_REVIEW_NODE_COLUMNS: tuple[str, ...] = (
     "is_signalised",
     "signal_direction",
     "junction",
+    "is_signalised_crossing",
 )
 
 # Link attributes added in schema version 2 (copied for KPI/tender reporting).
@@ -267,11 +269,13 @@ def _tag_text(value: Any) -> str:
     return tag_text(value)
 
 
-_NODE_SIGNAL_KEYS: tuple[str, ...] = ("is_signalised", "signal_direction", "junction")
+_NODE_SIGNAL_KEYS: tuple[str, ...] = (
+    "is_signalised", "signal_direction", "junction", "is_signalised_crossing",
+)
 
 
-def _node_signal_fields(data: Any) -> tuple[int, str, str]:
-    """``(is_signalised, signal_direction, junction)`` from node attributes.
+def _node_signal_fields(data: Any) -> tuple[int, str, str, int]:
+    """``(is_signalised, signal_direction, junction, is_signalised_crossing)`` from node attributes.
 
     Reads either the raw OSM tags (``highway``/``crossing``/
     ``traffic_signals:direction``) or already-resolved columns (after merging
@@ -284,7 +288,10 @@ def _node_signal_fields(data: Any) -> tuple[int, str, str]:
     direction = join_signal_directions(
         [data.get("signal_direction"), data.get("traffic_signals:direction")]
     )
-    return signalised, direction, _tag_text(data.get("junction"))
+    crossing = node_is_signalised_crossing(
+        data.get("crossing"), data.get("is_signalised_crossing")
+    )
+    return signalised, direction, _tag_text(data.get("junction")), crossing
 
 
 def _link_tag_columns(get: Any) -> dict[str, Any]:
@@ -398,13 +405,15 @@ def derive_aimsun_links_nodes_from_osm_graph(
     node_signalised = []
     node_signal_direction = []
     node_junction = []
+    node_crossing = []
     for node_id in nodes_gdf.index:
         node_data = projected.nodes[node_id]
         raw_highway = node_data.get("highway")
         highway = _tag_text(raw_highway)
         node_highway.append(highway)
         node_roundabout.append(int(highway.lower() == "mini_roundabout"))
-        signalised, direction, junction = _node_signal_fields(node_data)
+        signalised, direction, junction, crossing_signal = _node_signal_fields(node_data)
+        node_crossing.append(crossing_signal)
         node_signalised.append(signalised)
         node_signal_direction.append(direction)
         node_junction.append(junction)
@@ -418,6 +427,7 @@ def derive_aimsun_links_nodes_from_osm_graph(
             "is_signalised": node_signalised,
             "signal_direction": node_signal_direction,
             "junction": node_junction,
+            "is_signalised_crossing": node_crossing,
         },
         geometry=[Point(xy) for xy in zip(nodes_gdf["x"], nodes_gdf["y"])],
         crs=nodes_gdf.crs,
@@ -625,6 +635,9 @@ def gpkg_links_nodes_to_graph(
             ),
             signal_direction=join_signal_directions(node.get("signal_direction")),
             junction=_tag_text(node.get("junction")),
+            is_signalised_crossing=node_is_signalised_crossing(
+                node.get("crossing"), node.get("is_signalised_crossing")
+            ),
         )
 
     for _, link in links_gdf.iterrows():
@@ -688,6 +701,7 @@ def write_gpkg_layers(
     path = Path(gpkg_path)
     if path.exists():
         path.unlink()
+    path.parent.mkdir(parents=True, exist_ok=True)
     links.to_file(path, layer="links", driver="GPKG")
     nodes.to_file(path, layer="nodes", driver="GPKG")
     _write_schema_version(path)

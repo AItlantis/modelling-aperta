@@ -17,6 +17,7 @@ from aperta.osm_link_attrs import (
     is_hgv_restricted,
     join_signal_directions,
     node_is_signalised,
+    node_is_signalised_crossing,
     parse_speed_kmh,
     raw_tag_text,
     resolve_speed_with_source,
@@ -41,7 +42,9 @@ class LinkAttrHelpersTestCase(unittest.TestCase):
 
     def test_signalised(self):
         self.assertEqual(node_is_signalised("traffic_signals"), 1)
-        self.assertEqual(node_is_signalised(None, "traffic_signals"), 1)
+        self.assertEqual(node_is_signalised(None, "traffic_signals"), 0)  # crossing signals do not count
+        self.assertEqual(node_is_signalised_crossing("traffic_signals"), 1)
+        self.assertEqual(node_is_signalised_crossing("marked"), 0)
         self.assertEqual(node_is_signalised(["stop", "traffic_signals"]), 1)
         self.assertEqual(node_is_signalised("mini_roundabout", "marked"), 0)
         self.assertEqual(node_is_signalised(None, None, 1), 1)
@@ -98,7 +101,9 @@ class DerivePathTestCase(unittest.TestCase):
         by_id = nodes.set_index("node_id")
         self.assertEqual(int(by_id.loc["1", "is_signalised"]), 1)
         self.assertEqual(by_id.loc["1", "signal_direction"], "forward")
-        self.assertEqual(int(by_id.loc["2", "is_signalised"]), 1)
+        self.assertEqual(int(by_id.loc["2", "is_signalised"]), 0)  # crossing-only node
+        self.assertEqual(int(by_id.loc["2", "is_signalised_crossing"]), 1)
+        self.assertEqual(int(by_id.loc["1", "is_signalised_crossing"]), 0)
         self.assertEqual(int(by_id.loc["3", "is_signalised"]), 0)
         self.assertEqual(by_id.loc["3", "junction"], "circular")
         self.assertEqual(int(by_id.loc["4", "is_signalised"]), 0)
@@ -171,7 +176,7 @@ class ConsolidationSignalOrTestCase(unittest.TestCase):
         g.add_node(1, x=1000.0, y=1000.0)
         for n, (x, y) in zip([2, 3, 4, 5], [(1100, 1000), (900, 1000), (1000, 1100), (1000, 900)]):
             g.add_node(n, x=float(x), y=float(y))
-        g.add_node(6, x=1005.0, y=1005.0, crossing="traffic_signals", **{"traffic_signals:direction": "both"})
+        g.add_node(6, x=1005.0, y=1005.0, highway="traffic_signals", **{"traffic_signals:direction": "both"})
         for u, v in [(1, 2), (1, 3), (1, 4), (1, 5)]:
             g.add_edge(u, v)
             g.add_edge(v, u)
@@ -185,6 +190,39 @@ class ConsolidationSignalOrTestCase(unittest.TestCase):
         self.assertEqual(signalised[0]["signal_direction"], "both")
         plain = [d for d in out.nodes(data=True) if d[1].get("is_signalised") == 0]
         self.assertTrue(plain)
+
+
+class CrossingOnlyConsolidationTestCase(unittest.TestCase):
+    def test_crossing_only_member_does_not_signalise_merged_node(self):
+        g = nx.MultiDiGraph(crs="EPSG:2056")
+        g.add_node(1, x=1000.0, y=1000.0)
+        for n, (x, y) in zip([2, 3, 4, 5], [(1100, 1000), (900, 1000), (1000, 1100), (1000, 900)]):
+            g.add_node(n, x=float(x), y=float(y))
+        g.add_node(6, x=1005.0, y=1005.0, crossing="traffic_signals")
+        for u, v in [(1, 2), (1, 3), (1, 4), (1, 5)]:
+            g.add_edge(u, v)
+            g.add_edge(v, u)
+        g.add_edge(2, 6)
+        g.add_edge(6, 1)
+        out = consolidate_intersections(g, tolerance=20.0, obstacle_buffer=30.0)
+        merged = [d for _, d in out.nodes(data=True) if isinstance(d.get("osmid_original"), list)]
+        self.assertTrue(merged)
+        self.assertTrue(all(d["is_signalised"] == 0 for d in merged))
+        self.assertEqual(sum(d["is_signalised_crossing"] for d in merged), 1)
+
+
+class WriterCreatesParentTestCase(unittest.TestCase):
+    def test_write_gpkg_layers_creates_missing_output_dir(self):
+        import tempfile
+        from pathlib import Path
+
+        from aperta.osm_to_aimsun_gpkg import write_gpkg_layers
+
+        nodes, links = derive_aimsun_links_nodes_from_osm_graph(_raw_graph(), target_crs="EPSG:3857")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "does" / "not" / "exist" / "n.gpkg"
+            write_gpkg_layers(target, nodes=nodes, links=links)
+            self.assertTrue(target.is_file())
 
 
 class OnewayPairIdTestCase(unittest.TestCase):

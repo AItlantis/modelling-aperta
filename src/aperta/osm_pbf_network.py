@@ -50,6 +50,7 @@ from aperta.osm_link_attrs import (
     is_hgv_restricted,
     join_signal_directions,
     node_is_signalised,
+    node_is_signalised_crossing,
     raw_tag_text,
     resolve_speed_with_source,
 )
@@ -587,17 +588,18 @@ def join_way_tags_from_pbf(
         str(pbf_path), layer="points", bbox=bbox, columns=["osm_id", "highway", "other_tags"]
     )
     node_highway: dict[str, str] = {}
-    node_signal: dict[str, tuple[int, str, str]] = {}
+    node_signal: dict[str, tuple[int, str, str, int]] = {}
     for osm_id, highway, other in zip(points["osm_id"], points["highway"], points["other_tags"]):
         parsed_node = parse_pbf_other_tags(other)
         highway_text = highway if isinstance(highway, str) else ""
         if highway_text:
             node_highway[str(osm_id)] = highway_text
-        signalised = node_is_signalised(highway_text, parsed_node.get("crossing"))
+        signalised = node_is_signalised(highway_text)
+        crossing_signal = node_is_signalised_crossing(parsed_node.get("crossing"))
         direction = join_signal_directions(parsed_node.get("traffic_signals:direction"))
         junction = parsed_node.get("junction", "")
-        if signalised or direction or junction:
-            node_signal[str(osm_id)] = (signalised, direction, junction)
+        if signalised or direction or junction or crossing_signal:
+            node_signal[str(osm_id)] = (signalised, direction, junction, crossing_signal)
 
     links_gdf = links_gdf.copy()
     nodes_gdf = nodes_gdf.copy()
@@ -622,9 +624,11 @@ def join_way_tags_from_pbf(
 
     node_ids = nodes_gdf[node_id_col].astype(str)
     nodes_gdf["highway"] = node_ids.map(lambda n: node_highway.get(n, ""))
-    nodes_gdf["is_signalised"] = node_ids.map(lambda n: node_signal.get(n, (0, "", ""))[0])
-    nodes_gdf["signal_direction"] = node_ids.map(lambda n: node_signal.get(n, (0, "", ""))[1])
-    nodes_gdf["junction"] = node_ids.map(lambda n: node_signal.get(n, (0, "", ""))[2])
+    no_signal = (0, "", "", 0)
+    nodes_gdf["is_signalised"] = node_ids.map(lambda n: node_signal.get(n, no_signal)[0])
+    nodes_gdf["signal_direction"] = node_ids.map(lambda n: node_signal.get(n, no_signal)[1])
+    nodes_gdf["junction"] = node_ids.map(lambda n: node_signal.get(n, no_signal)[2])
+    nodes_gdf["is_signalised_crossing"] = node_ids.map(lambda n: node_signal.get(n, no_signal)[3])
 
     return links_gdf, nodes_gdf
 

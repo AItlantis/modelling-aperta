@@ -838,6 +838,7 @@ def _snapshot_node_signal_attrs(graph: nx.Graph) -> dict:
     from aperta.osm_link_attrs import (
         join_signal_directions,
         node_is_signalised,
+        node_is_signalised_crossing,
         tag_text,
     )
 
@@ -849,6 +850,7 @@ def _snapshot_node_signal_attrs(graph: nx.Graph) -> dict:
                 [data.get("signal_direction"), data.get("traffic_signals:direction")]
             ),
             tag_text(data.get("junction")),
+            node_is_signalised_crossing(data.get("crossing"), data.get("is_signalised_crossing")),
         )
     return snapshot
 
@@ -867,10 +869,12 @@ def _apply_node_signal_attrs(consolidated: nx.Graph, snapshot: dict) -> None:
         infos = [snapshot[m] for m in members if m in snapshot]
         if not infos:
             data.setdefault("is_signalised", 0)
+            data.setdefault("is_signalised_crossing", 0)
             continue
         data["is_signalised"] = int(any(info[0] for info in infos))
         data["signal_direction"] = join_signal_directions([info[1] for info in infos])
         data["junction"] = next((info[2] for info in infos if info[2]), "")
+        data["is_signalised_crossing"] = int(any(info[3] for info in infos))
 
 
 def flag_node_intersection_topology(graph: nx.Graph) -> None:

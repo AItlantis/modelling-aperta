@@ -412,16 +412,26 @@ def bus_lanes_count(tags: Any) -> int:
 def node_is_signalised(highway: Any = None, crossing: Any = None, existing: Any = None) -> int:
     """1 if a node is signalised, else 0.
 
-    Signalised means ``highway=traffic_signals`` OR ``crossing=traffic_signals``.
-    ``existing`` is an already-resolved ``is_signalised`` value (possibly a list
-    after node merging); when truthy it wins (logical OR).
+    Signalised means ``highway=traffic_signals`` ONLY (junction signals).
+    Pedestrian/crossing signals (``crossing=traffic_signals``) do NOT count;
+    see :func:`node_is_signalised_crossing`. ``crossing`` is accepted and ignored
+    for call-site compatibility. ``existing`` is an already-resolved
+    ``is_signalised`` value (possibly a list after node merging); when truthy it
+    wins (logical OR).
     """
+
+    del crossing  # crossing signals are tracked by is_signalised_crossing
+    if any(value in {"1", "1.0", "true", "yes"} for value in tag_values(existing)):
+        return 1
+    return int("traffic_signals" in tag_values(highway))
+
+
+def node_is_signalised_crossing(crossing: Any = None, existing: Any = None) -> int:
+    """1 if a node carries pedestrian/crossing signals (``crossing=traffic_signals``)."""
 
     if any(value in {"1", "1.0", "true", "yes"} for value in tag_values(existing)):
         return 1
-    return int(
-        "traffic_signals" in tag_values(highway) or "traffic_signals" in tag_values(crossing)
-    )
+    return int("traffic_signals" in tag_values(crossing))
 
 
 def join_signal_directions(values: Any) -> str:
