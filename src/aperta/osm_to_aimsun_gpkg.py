@@ -711,7 +711,8 @@ def read_psp_schema_version(gpkg_path: str | Path) -> str:
     import sqlite3
 
     try:
-        with closing(sqlite3.connect(str(gpkg_path))) as connection:
+        uri = Path(gpkg_path).resolve().as_uri() + "?mode=ro"  # never create a missing file
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
             row = connection.execute(
                 "SELECT value FROM psp_metadata WHERE key = 'psp_schema_version'"
             ).fetchone()
