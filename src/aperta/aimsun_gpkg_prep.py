@@ -189,6 +189,60 @@ def collapse_reverse_pairs(
     return deduped, stats
 
 
+def assign_oneway_pair_ids(
+    links: "gpd.GeoDataFrame",
+    *,
+    from_col: str = "from_node",
+    to_col: str = "to_node",
+    out_col: str = "oneway_pair_id",
+    geom_tol: float = 0.5,
+) -> "gpd.GeoDataFrame":
+    """Label the two directed links of one physical road with a shared id.
+
+    Two rows are a pair when they connect the same node pair in opposite
+    orientations and their geometries are reverse-equal within ``geom_tol``
+    metres (the same test as :func:`collapse_reverse_pairs`). Both rows get the
+    id ``"<min_node>|<max_node>|<n>"``; every other row (true one-way, dual
+    ``direction == "2"`` rows, parallel distinct roads) gets ``""``. Returns a
+    copy; the input is not mutated.
+    """
+
+    result = links.copy()
+    geoms = list(result.geometry)
+    from_values = [str(v) for v in result[from_col].to_numpy()]
+    to_values = [str(v) for v in result[to_col].to_numpy()]
+    ids = [""] * len(result)
+    seen: dict[tuple[str, str], list[int]] = {}
+    paired: set[int] = set()
+    counters: dict[tuple[str, str], int] = {}
+    for pos in range(len(result)):
+        a, b = from_values[pos], to_values[pos]
+        if a == b:
+            continue
+        key = tuple(sorted((a, b)))
+        candidates = seen.setdefault(key, [])
+        match = None
+        for cand in candidates:
+            if cand in paired:
+                continue
+            if (
+                from_values[cand] == b
+                and to_values[cand] == a
+                and _reverse_equal(geoms[cand], geoms[pos], geom_tol)
+            ):
+                match = cand
+                break
+        if match is None:
+            candidates.append(pos)
+            continue
+        counters[key] = counters.get(key, 0) + 1
+        pair_id = f"{key[0]}|{key[1]}|{counters[key]}"
+        ids[match] = ids[pos] = pair_id
+        paired.update((match, pos))
+    result[out_col] = ids
+    return result
+
+
 def _preserved_values_equal(
     links: "gpd.GeoDataFrame",
     left: int,

@@ -750,6 +750,11 @@ def consolidate_intersections(
         if detect_roundabouts and roundabout_locations is None:
             roundabout_locations = auto_roundabout_xy
 
+    # 1b. Snapshot per-node signal attributes of the ORIGINAL nodes so that a
+    #     merged node is signalised if ANY member was (logical OR). osmnx would
+    #     otherwise keep only a list of differing raw values.
+    signal_snapshot = _snapshot_node_signal_attrs(graph)
+
     # 2. Consolidate. OSMnx 2.x doesn't expose `edge_attr_aggs`, so the
     #    edge aggregation (numeric-mean for `lanes` / `maxspeed`, etc.)
     #    runs as a post-pass below on list-valued attrs only.
@@ -793,6 +798,8 @@ def consolidate_intersections(
         # OSM tags are already collapsed.
         d["lanes_per_direction"] = lanes_per_direction(d)
 
+    _apply_node_signal_attrs(consolidated, signal_snapshot)
+
     # 4. Collapse list-valued highway to a single string, then per-node
     #    intersection topology + OSM highway-rank classification.
     collapse_osm_highway_lists_by_rank(consolidated)
@@ -824,6 +831,46 @@ def consolidate_intersections(
         _allocate(roundabout_locations, "roundabout")
 
     return consolidated
+
+
+def _snapshot_node_signal_attrs(graph: nx.Graph) -> dict:
+    """``{node: (is_signalised, signal_direction, junction)}`` for every node."""
+    from aperta.osm_link_attrs import (
+        join_signal_directions,
+        node_is_signalised,
+        tag_text,
+    )
+
+    snapshot = {}
+    for node, data in graph.nodes(data=True):
+        snapshot[node] = (
+            node_is_signalised(data.get("highway"), data.get("crossing"), data.get("is_signalised")),
+            join_signal_directions(
+                [data.get("signal_direction"), data.get("traffic_signals:direction")]
+            ),
+            tag_text(data.get("junction")),
+        )
+    return snapshot
+
+
+def _apply_node_signal_attrs(consolidated: nx.Graph, snapshot: dict) -> None:
+    """Set ``is_signalised`` (OR), ``signal_direction`` (joined) and ``junction``
+    on every consolidated node from its original member nodes."""
+    from aperta.osm_link_attrs import join_signal_directions
+
+    for _, data in consolidated.nodes(data=True):
+        members = data.get("osmid_original")
+        if members is None:
+            members = []
+        elif not isinstance(members, (list, tuple, set)):
+            members = [members]
+        infos = [snapshot[m] for m in members if m in snapshot]
+        if not infos:
+            data.setdefault("is_signalised", 0)
+            continue
+        data["is_signalised"] = int(any(info[0] for info in infos))
+        data["signal_direction"] = join_signal_directions([info[1] for info in infos])
+        data["junction"] = next((info[2] for info in infos if info[2]), "")
 
 
 def flag_node_intersection_topology(graph: nx.Graph) -> None:

@@ -51,6 +51,7 @@ saved links/nodes GeoPackage round-trip back into an
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -63,13 +64,28 @@ from aperta.network_processing import largest_weakly_connected_subgraph
 from aperta.osm_link_attrs import (
     DEFAULT_LANES_BY_HIGHWAY,
     DEFAULT_SPEED_KMH_BY_HIGHWAY,
+    HGV_LINK_COLUMNS,
+    PT_WAY_COLUMNS,
+    PT_WAY_RAW_COLUMNS,
+    bus_lanes_count,
     ensure_linestring,
     first_osm_value,
+    is_hgv_restricted,
+    join_signal_directions,
+    node_is_signalised,
     normalize_direction,
     normalize_highway,
     parse_lanes,
     parse_speed_kmh,
+    raw_tag_text,
+    resolve_speed_with_source,
+    tag_text,
 )
+
+# Schema version of the nodes/links layers written by this module. Version 1
+# (no marker) lacks is_signalised/hgv/speed_source/... ; readers must tolerate
+# missing columns. See docs/platform/2026-10-05_qatar_tender_interfaces.md.
+PSP_SCHEMA_VERSION = "2"
 
 # Aimsun link/node column names ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see module docstring for the
 # `aimsun_import_save_riyadh_city.py` `setXxxGisColumn(...)` evidence.
@@ -101,15 +117,25 @@ GEOMETRY_REVIEW_LINK_COLUMNS: tuple[str, ...] = (
     "access",
     "surface",
 )
-GEOMETRY_REVIEW_NODE_COLUMNS: tuple[str, ...] = ("is_roundabout",)
-
-# OSM way attributes used to identify public-transport lanes and priority.
-PT_WAY_COLUMNS: tuple[str, ...] = (
-    "bus", "psv", "busway", "busway:left", "busway:right", "busway:both",
-    "bus:lanes", "bus:lanes:forward", "bus:lanes:backward",
-    "psv:lanes", "psv:lanes:forward", "psv:lanes:backward",
-    "oneway:bus", "oneway:psv", "access:lanes", "access:lanes:forward", "access:lanes:backward",
+GEOMETRY_REVIEW_NODE_COLUMNS: tuple[str, ...] = (
+    "is_roundabout",
+    "is_signalised",
+    "signal_direction",
+    "junction",
 )
+
+# Link attributes added in schema version 2 (copied for KPI/tender reporting).
+GEOMETRY_REVIEW_LINK_COLUMNS_V2: tuple[str, ...] = (
+    "hgv",
+    "hgv_restricted",
+    "speed_source",
+    "maxspeed_raw",
+    "oneway_pair_id",
+    "osm_way_id",
+)
+
+# OSM way attributes used to identify public-transport lanes and priority:
+# PT_WAY_COLUMNS is defined once in aperta.osm_link_attrs and re-exported here.
 
 _HIGHWAY_NAME_PRIORITY: dict[str, int] = {
     "motorway": 90,
@@ -237,9 +263,48 @@ def _clean_name_text(value: Any) -> str:
 def _tag_text(value: Any) -> str:
     """Resolve an optional OSM tag to a stable scalar GIS attribute."""
 
-    resolved = first_osm_value(value, "")
-    text = "" if resolved is None else str(resolved).strip()
-    return "" if text.lower() in {"", "nan", "none"} else text
+    return tag_text(value)
+
+
+_NODE_SIGNAL_KEYS: tuple[str, ...] = ("is_signalised", "signal_direction", "junction")
+
+
+def _node_signal_fields(data: Any) -> tuple[int, str, str]:
+    """``(is_signalised, signal_direction, junction)`` from node attributes.
+
+    Reads either the raw OSM tags (``highway``/``crossing``/
+    ``traffic_signals:direction``) or already-resolved columns (after merging
+    or a GPKG round trip); an existing truthy ``is_signalised`` wins.
+    """
+
+    signalised = node_is_signalised(
+        data.get("highway"), data.get("crossing"), data.get("is_signalised")
+    )
+    direction = join_signal_directions(
+        [data.get("signal_direction"), data.get("traffic_signals:direction")]
+    )
+    return signalised, direction, _tag_text(data.get("junction"))
+
+
+def _link_tag_columns(get: Any) -> dict[str, Any]:
+    """PT/HGV link columns from a ``key -> value`` getter (raw tags or columns)."""
+
+    pt_tags = {column: _tag_text(get(column)) for column in PT_WAY_RAW_COLUMNS}
+    hgv = _tag_text(get("hgv"))
+    restricted = get("hgv_restricted")
+    if restricted is None or tag_text(restricted) == "":
+        restricted_value = is_hgv_restricted(hgv, get("access:hgv"))
+    else:
+        try:
+            restricted_value = int(float(tag_text(restricted)) != 0)
+        except ValueError:
+            restricted_value = int(tag_text(restricted).lower() in {"true", "yes"})
+    return {
+        **pt_tags,
+        "bus_lanes_count": bus_lanes_count(pt_tags),
+        "hgv": hgv,
+        "hgv_restricted": restricted_value,
+    }
 
 
 def _optional_lane_count(value: Any) -> int | None:
@@ -328,11 +393,19 @@ def derive_aimsun_links_nodes_from_osm_graph(
 
     node_highway = []
     node_roundabout = []
+    node_signalised = []
+    node_signal_direction = []
+    node_junction = []
     for node_id in nodes_gdf.index:
-        raw_highway = projected.nodes[node_id].get("highway")
+        node_data = projected.nodes[node_id]
+        raw_highway = node_data.get("highway")
         highway = _tag_text(raw_highway)
         node_highway.append(highway)
         node_roundabout.append(int(highway.lower() == "mini_roundabout"))
+        signalised, direction, junction = _node_signal_fields(node_data)
+        node_signalised.append(signalised)
+        node_signal_direction.append(direction)
+        node_junction.append(junction)
 
     nodes_out = gpd.GeoDataFrame(
         {
@@ -340,6 +413,9 @@ def derive_aimsun_links_nodes_from_osm_graph(
             "name": nodes_gdf.index.astype(str),
             "highway": node_highway,
             "is_roundabout": node_roundabout,
+            "is_signalised": node_signalised,
+            "signal_direction": node_signal_direction,
+            "junction": node_junction,
         },
         geometry=[Point(xy) for xy in zip(nodes_gdf["x"], nodes_gdf["y"])],
         crs=nodes_gdf.crs,
@@ -350,7 +426,7 @@ def derive_aimsun_links_nodes_from_osm_graph(
         u, v, k = idx
         osm_highway = normalize_highway(edge.get("highway"))
         lanes = parse_lanes(edge.get("lanes"), osm_highway, lane_defaults=resolved_lane_defaults)
-        speed_kmh = parse_speed_kmh(
+        speed_kmh, speed_source = resolve_speed_with_source(
             edge.get("maxspeed"), osm_highway, speed_defaults=resolved_speed_defaults
         )
         name_value = resolve_merged_name(
@@ -370,6 +446,10 @@ def derive_aimsun_links_nodes_from_osm_graph(
                 "osm_highway": osm_highway,
                 "lanes": lanes,
                 "speed_kmh": speed_kmh,
+                "speed_source": speed_source,
+                "maxspeed_raw": raw_tag_text(edge.get("maxspeed")),
+                "oneway_pair_id": "",
+                "osm_way_id": raw_tag_text(edge.get("osmid")),
                 "capacity": int(max(600, lanes * 900)),
                 "direction": normalize_direction(edge.get("oneway")),
                 "oneway": _tag_text(edge.get("oneway")),
@@ -382,7 +462,7 @@ def derive_aimsun_links_nodes_from_osm_graph(
                 "change_lanes": _tag_text(edge.get("change:lanes")),
                 "access": _tag_text(edge.get("access")),
                 "surface": _tag_text(edge.get("surface")),
-                **{column: _tag_text(edge.get(column)) for column in PT_WAY_COLUMNS},
+                **_link_tag_columns(edge.get),
                 # I6: bridge/tunnel/level, read straight off the raw OSM tags.
                 "bridge": 1 if _yesish(edge.get("bridge")) else 0,
                 "tunnel": 1 if _yesish(edge.get("tunnel")) else 0,
@@ -439,6 +519,7 @@ def graph_to_gpkg_frames(graph: nx.MultiDiGraph) -> tuple[gpd.GeoDataFrame, gpd.
                     bool(first_osm_value(data.get("is_roundabout"), False))
                     or _tag_text(data.get("highway")).lower() == "mini_roundabout"
                 ),
+                **dict(zip(_NODE_SIGNAL_KEYS, _node_signal_fields(data))),
                 "geometry": Point(float(data["x"]), float(data["y"])),
             }
         )
@@ -465,6 +546,10 @@ def graph_to_gpkg_frames(graph: nx.MultiDiGraph) -> tuple[gpd.GeoDataFrame, gpd.
                 "osm_highway": str(first_osm_value(data.get("highway")) or ""),
                 "lanes": int(first_osm_value(data.get("lanes")) or 1),
                 "speed_kmh": float(first_osm_value(data.get("maxspeed")) or 50),
+                "speed_source": _tag_text(data.get("speed_source")),
+                "maxspeed_raw": raw_tag_text(data.get("maxspeed_raw")),
+                "oneway_pair_id": _tag_text(data.get("oneway_pair_id")),
+                "osm_way_id": raw_tag_text(data.get("osm_way_id")),
                 "capacity": int(first_osm_value(data.get("capacity")) or 600),
                 "direction": str(first_osm_value(data.get("direction")) or "2"),
                 "oneway": _tag_text(data.get("source_oneway", data.get("oneway"))),
@@ -480,7 +565,7 @@ def graph_to_gpkg_frames(graph: nx.MultiDiGraph) -> tuple[gpd.GeoDataFrame, gpd.
                 "change_lanes": _tag_text(data.get("change_lanes")),
                 "access": _tag_text(data.get("access")),
                 "surface": _tag_text(data.get("surface")),
-                **{column: _tag_text(data.get(column)) for column in PT_WAY_COLUMNS},
+                **_link_tag_columns(data.get),
                 "bridge": int(first_osm_value(data.get("bridge")) or 0),
                 "tunnel": int(first_osm_value(data.get("tunnel")) or 0),
                 "level": int(first_osm_value(data.get("level")) or 0),
@@ -533,6 +618,11 @@ def gpkg_links_nodes_to_graph(
             y=float(point.y),
             highway=(node.get("highway") or None),
             is_roundabout=int(first_osm_value(node.get("is_roundabout"), 0) or 0),
+            is_signalised=node_is_signalised(
+                node.get("highway"), node.get("crossing"), node.get("is_signalised")
+            ),
+            signal_direction=join_signal_directions(node.get("signal_direction")),
+            junction=_tag_text(node.get("junction")),
         )
 
     for _, link in links_gdf.iterrows():
@@ -562,7 +652,11 @@ def gpkg_links_nodes_to_graph(
             change_lanes=link.get("change_lanes"),
             access=link.get("access"),
             surface=link.get("surface"),
-            **{column: link.get(column) for column in PT_WAY_COLUMNS},
+            **{column: link.get(column) for column in (*PT_WAY_COLUMNS, *HGV_LINK_COLUMNS)},
+            speed_source=link.get("speed_source"),
+            maxspeed_raw=link.get("maxspeed_raw"),
+            oneway_pair_id=link.get("oneway_pair_id"),
+            osm_way_id=link.get("osm_way_id"),
             geometry=link.geometry,
             length=float(link.geometry.length),
         )
@@ -594,3 +688,33 @@ def write_gpkg_layers(
         path.unlink()
     links.to_file(path, layer="links", driver="GPKG")
     nodes.to_file(path, layer="nodes", driver="GPKG")
+    _write_schema_version(path)
+
+
+def _write_schema_version(path: Path) -> None:
+    """Record ``psp_schema_version`` in a plain key/value table (not a feature layer)."""
+    import sqlite3
+
+    with closing(sqlite3.connect(str(path))) as connection:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS psp_metadata (key TEXT PRIMARY KEY, value TEXT)"
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO psp_metadata (key, value) VALUES (?, ?)",
+            ("psp_schema_version", PSP_SCHEMA_VERSION),
+        )
+        connection.commit()
+
+
+def read_psp_schema_version(gpkg_path: str | Path) -> str:
+    """``psp_schema_version`` of a GPKG; ``"1"`` when the marker is absent (old cache)."""
+    import sqlite3
+
+    try:
+        with closing(sqlite3.connect(str(gpkg_path))) as connection:
+            row = connection.execute(
+                "SELECT value FROM psp_metadata WHERE key = 'psp_schema_version'"
+            ).fetchone()
+    except sqlite3.Error:
+        return "1"
+    return str(row[0]) if row and row[0] else "1"

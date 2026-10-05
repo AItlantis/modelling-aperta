@@ -177,7 +177,43 @@ def _require_osmnx():
         raise ImportError(
             "`osmnx` is required for this helper. Install `aperta[osm]` to enable it."
         ) from exc
+    extend_osmnx_useful_tags(ox)
     return ox
+
+
+#: Way tags osmnx must retain for the GPKG schema (PT lanes, HGV, directional lanes).
+_EXTRA_WAY_TAGS: tuple[str, ...] = (
+    "lanes:forward", "lanes:backward", "turn:lanes", "change:lanes", "surface", "layer",
+    "hgv", "access:hgv",
+    "bus", "psv", "busway", "busway:left", "busway:right", "busway:both",
+    "bus:lanes", "bus:lanes:forward", "bus:lanes:backward",
+    "psv:lanes", "psv:lanes:forward", "psv:lanes:backward",
+    "lanes:bus", "lanes:bus:forward", "lanes:bus:backward",
+    "lanes:psv", "lanes:psv:forward", "lanes:psv:backward",
+    "oneway:bus", "oneway:psv",
+    "access:lanes", "access:lanes:forward", "access:lanes:backward",
+)
+#: Node tags osmnx must retain for signalised-junction / roundabout counting.
+_EXTRA_NODE_TAGS: tuple[str, ...] = (
+    "highway", "crossing", "traffic_signals:direction", "junction",
+)
+
+
+def extend_osmnx_useful_tags(ox) -> None:
+    """Idempotently extend ``ox.settings.useful_tags_way``/``useful_tags_node``.
+
+    osmnx drops every OSM tag outside these lists, so without this the raw
+    (osmnx) derive path could not see ``hgv``, ``bus:lanes``/``lanes:bus``
+    families or node ``crossing``/``traffic_signals:direction``.
+    """
+    settings = getattr(ox, "settings", None)
+    if settings is None:
+        return
+    for attr, extra in (("useful_tags_way", _EXTRA_WAY_TAGS), ("useful_tags_node", _EXTRA_NODE_TAGS)):
+        current = list(getattr(settings, attr, None) or [])
+        merged = current + [tag for tag in extra if tag not in current]
+        if merged != current:
+            setattr(settings, attr, merged)
 
 
 def _polygon_to_4326(

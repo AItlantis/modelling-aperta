@@ -67,6 +67,7 @@ DEFAULT_LANES_BY_HIGHWAY: dict[str, int] = {
 }
 
 _MPH_TO_KMH = 1.609344
+_ZONE_CODE_RE = re.compile(r"^[a-z]{2}(-[a-z0-9]+)?:")
 
 
 def _is_nan(value: Any) -> bool:
@@ -208,7 +209,7 @@ def parse_speed_kmh(
             speed = parse_speed_kmh(
                 item, highway, speed_defaults=speed_defaults, default=default
             )
-            if speed:
+            if speed > 0:
                 return speed
         return float(fallback)
     if value is None or _is_nan(value):
@@ -216,6 +217,9 @@ def parse_speed_kmh(
 
     text = str(value).lower().replace("kph", "").replace("km/h", "").strip()
     text = text.replace(";", "|").split("|")[0].strip()
+    if _ZONE_CODE_RE.match(text):
+        # Zone codes ("RU:urban", "DE:30") are not decoded: take the fallback.
+        return float(fallback)
     is_mph = "mph" in text
     if is_mph:
         text = text.replace("mph", "").strip()
@@ -226,6 +230,9 @@ def parse_speed_kmh(
     speed = float(match.group(0))
     if is_mph:
         speed *= _MPH_TO_KMH
+    if speed <= 0:
+        # 0 is treated as a missing tag.
+        return float(fallback)
     return round(speed, 2)
 
 
@@ -302,3 +309,160 @@ def ensure_linestring(geom: Any, u: Any, v: Any, nodes_gdf: "gpd.GeoDataFrame") 
             if parts:
                 return max(parts, key=lambda part: part.length)
     return LineString([nodes_gdf.loc[u].geometry, nodes_gdf.loc[v].geometry])
+
+
+# --- Public-transport / HGV / signal attribute helpers (psp_schema_version 2) --
+
+#: Raw OSM way tags (count form) that mark bus/psv lanes without positions.
+PT_COUNT_TAG_COLUMNS: tuple[str, ...] = (
+    "lanes:bus", "lanes:bus:forward", "lanes:bus:backward",
+    "lanes:psv", "lanes:psv:forward", "lanes:psv:backward",
+)
+
+#: Derived GPKG column: bus/psv lane count for the link (informational).
+BUS_LANES_COUNT_COLUMN = "bus_lanes_count"
+
+#: Raw OSM way tags carrying public-transport lane/priority information.
+PT_WAY_RAW_COLUMNS: tuple[str, ...] = (
+    "bus", "psv", "busway", "busway:left", "busway:right", "busway:both",
+    "bus:lanes", "bus:lanes:forward", "bus:lanes:backward",
+    "psv:lanes", "psv:lanes:forward", "psv:lanes:backward",
+    "oneway:bus", "oneway:psv", "access:lanes", "access:lanes:forward", "access:lanes:backward",
+    *PT_COUNT_TAG_COLUMNS,
+)
+
+#: Every PT link column in the GPKG: raw tags plus the derived lane count.
+#: Single source of truth for aperta writers, the PBF join, the dedup
+#: ``preserve_columns`` and the osmimporter step-10 reader.
+PT_WAY_COLUMNS: tuple[str, ...] = (*PT_WAY_RAW_COLUMNS, BUS_LANES_COUNT_COLUMN)
+
+#: HGV link columns (raw tag + derived restriction flag).
+HGV_LINK_COLUMNS: tuple[str, ...] = ("hgv", "hgv_restricted")
+
+#: OSM way tags read to derive the HGV columns (``access:hgv`` is not stored).
+HGV_RAW_TAGS: tuple[str, ...] = ("hgv", "access:hgv")
+
+HGV_RESTRICTED_VALUES: frozenset[str] = frozenset({"no", "destination", "delivery", "private"})
+
+_PT_PIPE_KEYS: tuple[str, ...] = (
+    "bus:lanes", "bus:lanes:forward", "bus:lanes:backward",
+    "psv:lanes", "psv:lanes:forward", "psv:lanes:backward",
+)
+
+
+def tag_text(value: Any) -> str:
+    """Scalar, stripped text for an optional OSM tag ("" when missing/nan/none)."""
+
+    resolved = first_osm_value(value, "")
+    text = "" if resolved is None else str(resolved).strip()
+    return "" if text.lower() in {"", "nan", "none"} else text
+
+
+def tag_values(value: Any) -> list[str]:
+    """All lowercased, non-empty values of a tag (list-valued or ``;``-joined)."""
+
+    items = value if isinstance(value, (list, tuple)) else [value]
+    out: list[str] = []
+    for item in items:
+        if item is None or _is_nan(item):
+            continue
+        for part in str(item).split(";"):
+            text = part.strip().lower()
+            if text and text not in {"nan", "none"}:
+                out.append(text)
+    return out
+
+
+def is_hgv_restricted(hgv: Any, access_hgv: Any = None) -> int:
+    """1 if ``hgv`` (falling back to ``access:hgv``) is a restrictive value, else 0."""
+
+    values = tag_values(hgv) or tag_values(access_hgv)
+    return int(any(value in HGV_RESTRICTED_VALUES for value in values))
+
+
+def bus_lanes_count(tags: Any) -> int:
+    """Bus/psv lane count derived from a tag mapping (informational).
+
+    Pipe form first (``bus:lanes*``/``psv:lanes*``: count of non-``no`` tokens),
+    else count form (``lanes:bus*``/``lanes:psv*``), else 0. The maximum across
+    the direction/mode variants is returned, so one lane tagged for both ``bus``
+    and ``psv`` is not double counted. Positions stay with the importer.
+    """
+
+    pipe_counts = []
+    for key in _PT_PIPE_KEYS:
+        text = tag_text(tags.get(key))
+        if text:
+            tokens = [tok.strip().lower() for tok in text.split("|")]
+            pipe_counts.append(sum(1 for tok in tokens if tok and tok != "no"))
+    if any(pipe_counts):
+        return max(pipe_counts)
+    count_values = []
+    for key in PT_COUNT_TAG_COLUMNS:
+        text = tag_text(tags.get(key))
+        if text:
+            try:
+                count_values.append(max(0, int(float(text.split(";")[0].split("|")[0]))))
+            except ValueError:
+                continue
+    return max(count_values) if count_values else 0
+
+
+def node_is_signalised(highway: Any = None, crossing: Any = None, existing: Any = None) -> int:
+    """1 if a node is signalised, else 0.
+
+    Signalised means ``highway=traffic_signals`` OR ``crossing=traffic_signals``.
+    ``existing`` is an already-resolved ``is_signalised`` value (possibly a list
+    after node merging); when truthy it wins (logical OR).
+    """
+
+    if any(value in {"1", "1.0", "true", "yes"} for value in tag_values(existing)):
+        return 1
+    return int(
+        "traffic_signals" in tag_values(highway) or "traffic_signals" in tag_values(crossing)
+    )
+
+
+def join_signal_directions(values: Any) -> str:
+    """``;``-joined unique non-empty ``traffic_signals:direction`` values."""
+
+    seen: list[str] = []
+    for value in tag_values(values):
+        if value not in seen:
+            seen.append(value)
+    return ";".join(seen)
+
+
+def raw_tag_text(value: Any) -> str:
+    """Raw OSM tag text for GIS storage: list values are ``;``-joined, else ``str``."""
+
+    if isinstance(value, (list, tuple)):
+        parts = [str(v).strip() for v in value if v is not None and not _is_nan(v)]
+        return ";".join(part for part in parts if part)
+    if value is None or _is_nan(value):
+        return ""
+    text = str(value).strip()
+    return "" if text.lower() in {"nan", "none"} else text
+
+
+def resolve_speed_with_source(
+    value: Any,
+    highway: str | None = None,
+    *,
+    speed_defaults: dict[str, float] | None = None,
+    default: float = 50.0,
+) -> tuple[float, str]:
+    """Return ``(speed_kmh, source)`` for a raw ``maxspeed`` tag.
+
+    ``source`` is ``"maxspeed"`` when the tag parsed to a positive speed, else
+    ``"default:<highway>"`` (``"default:global"`` when the highway has no entry
+    in ``speed_defaults``). The result is always > 0.
+    """
+
+    explicit = parse_speed_kmh(value, None, default=-1.0)
+    if explicit > 0:
+        return explicit, "maxspeed"
+    defaults = speed_defaults if speed_defaults is not None else DEFAULT_SPEED_KMH_BY_HIGHWAY
+    if highway is not None and highway in defaults and float(defaults[highway]) > 0:
+        return float(defaults[highway]), f"default:{highway}"
+    return float(default), "default:global"

@@ -43,6 +43,15 @@ from aperta.osm_link_attrs import (
     parse_lanes,
     parse_speed_kmh,
 )
+from aperta.osm_link_attrs import (
+    PT_WAY_RAW_COLUMNS,
+    bus_lanes_count,
+    is_hgv_restricted,
+    join_signal_directions,
+    node_is_signalised,
+    raw_tag_text,
+    resolve_speed_with_source,
+)
 from aperta.osm_tags import is_osm_truthy, parse_pbf_other_tags, resolve_level
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -84,7 +93,7 @@ _PRIVATE_LOCAL_HIGHWAYS = frozenset({"residential", "unclassified"})
 # `riyadh_city_pbf_prepare.py`'s `normalize_direction`.
 _ONEWAY_HIGHWAYS = frozenset({"motorway", "motorway_link"})
 
-_PT_WAY_TAGS = ("bus", "psv", "busway", "busway:left", "busway:right", "busway:both", "bus:lanes", "bus:lanes:forward", "bus:lanes:backward", "psv:lanes", "psv:lanes:forward", "psv:lanes:backward", "oneway:bus", "oneway:psv", "access:lanes", "access:lanes:forward", "access:lanes:backward")
+_PT_WAY_TAGS = PT_WAY_RAW_COLUMNS
 
 
 def _tag_value(tags: Any, key: str, default: str | None = None) -> str | None:
@@ -251,9 +260,12 @@ def split_ways_to_links(
         lanes = parse_lanes(
             _tag_value(tags, "lanes"), highway, lane_defaults=DEFAULT_LANES_BY_HIGHWAY
         )
-        speed = parse_speed_kmh(
+        speed, speed_source = resolve_speed_with_source(
             _tag_value(tags, "maxspeed"), highway, speed_defaults=DEFAULT_SPEED_KMH_BY_HIGHWAY
         )
+        maxspeed_raw = raw_tag_text(_tag_value(tags, "maxspeed"))
+        hgv = raw_tag_text(_tag_value(tags, "hgv"))
+        hgv_restricted = is_hgv_restricted(hgv, _tag_value(tags, "access:hgv"))
         direction = normalize_direction(
             _tag_value(tags, "oneway"), highway, oneway_highways=_ONEWAY_HIGHWAYS
         )
@@ -297,6 +309,12 @@ def split_ways_to_links(
                     "road_type": highway,
                     "lanes": lanes,
                     "speed_kmh": speed,
+                    "speed_source": speed_source,
+                    "maxspeed_raw": maxspeed_raw,
+                    "oneway_pair_id": "",
+                    "osm_way_id": str(way["way_id"]),
+                    "hgv": hgv,
+                    "hgv_restricted": hgv_restricted,
                     "capacity": int(max(600, lanes * 900)),
                     "direction": link_direction,
                     # Preserve source semantics for post-import lane/junction
@@ -564,13 +582,20 @@ def join_way_tags_from_pbf(
         }
 
     points = pyogrio.read_dataframe(
-        str(pbf_path), layer="points", bbox=bbox, columns=["osm_id", "highway"]
+        str(pbf_path), layer="points", bbox=bbox, columns=["osm_id", "highway", "other_tags"]
     )
-    node_highway = {
-        str(osm_id): str(highway)
-        for osm_id, highway in zip(points["osm_id"], points["highway"])
-        if isinstance(highway, str) and highway
-    }
+    node_highway: dict[str, str] = {}
+    node_signal: dict[str, tuple[int, str, str]] = {}
+    for osm_id, highway, other in zip(points["osm_id"], points["highway"], points["other_tags"]):
+        parsed_node = parse_pbf_other_tags(other)
+        highway_text = highway if isinstance(highway, str) else ""
+        if highway_text:
+            node_highway[str(osm_id)] = highway_text
+        signalised = node_is_signalised(highway_text, parsed_node.get("crossing"))
+        direction = join_signal_directions(parsed_node.get("traffic_signals:direction"))
+        junction = parsed_node.get("junction", "")
+        if signalised or direction or junction:
+            node_signal[str(osm_id)] = (signalised, direction, junction)
 
     links_gdf = links_gdf.copy()
     nodes_gdf = nodes_gdf.copy()
@@ -588,8 +613,16 @@ def join_way_tags_from_pbf(
     links_gdf["level"] = level
     for tag in _PT_WAY_TAGS:
         links_gdf[tag] = [way_tags.get(osmid, {}).get(tag, "") for osmid in osmids]
+    links_gdf["bus_lanes_count"] = [
+        bus_lanes_count({tag: way_tags.get(osmid, {}).get(tag, "") for tag in _PT_WAY_TAGS})
+        for osmid in osmids
+    ]
 
-    nodes_gdf["highway"] = nodes_gdf[node_id_col].astype(str).map(lambda n: node_highway.get(n, ""))
+    node_ids = nodes_gdf[node_id_col].astype(str)
+    nodes_gdf["highway"] = node_ids.map(lambda n: node_highway.get(n, ""))
+    nodes_gdf["is_signalised"] = node_ids.map(lambda n: node_signal.get(n, (0, "", ""))[0])
+    nodes_gdf["signal_direction"] = node_ids.map(lambda n: node_signal.get(n, (0, "", ""))[1])
+    nodes_gdf["junction"] = node_ids.map(lambda n: node_signal.get(n, (0, "", ""))[2])
 
     return links_gdf, nodes_gdf
 
